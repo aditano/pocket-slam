@@ -84,56 +84,142 @@ test.describe('Live mode with mocked camera + IMU', () => {
         }
       ).DeviceOrientationEvent.requestPermission = grant;
 
-      // Animated canvas → MediaStream for getUserMedia.
+      /**
+       * Physically consistent handheld sim (matches unit-test motion profile):
+       * 0–1s stationary bias calibration, 1–3s lateral +0.6 m cosine pulse,
+       * then hold. Camera canvas projects a fronto-parallel wall so vision
+       * parallax agrees with IMU translation (required after ZUPT tightening).
+       */
+      type Sim = {
+        t0: number | null;
+        truePosX: (tSec: number) => number;
+        trueAccelX: (tSec: number) => number;
+      };
+      const totalDisp = 0.6;
+      const moveDuration = 2.0;
+      const sim: Sim = {
+        t0: null,
+        truePosX: (tSec: number) => {
+          if (tSec <= 1.0) return 0;
+          if (tSec >= 3.0) return totalDisp;
+          const u = tSec - 1.0;
+          return 0.5 * totalDisp * (1 - Math.cos((Math.PI * u) / moveDuration));
+        },
+        trueAccelX: (tSec: number) => {
+          if (tSec <= 1.0 || tSec >= 3.0) return 0;
+          const u = tSec - 1.0;
+          const omega = Math.PI / moveDuration;
+          return 0.5 * totalDisp * omega * omega * Math.cos(omega * u);
+        },
+      };
+      (
+        window as unknown as { __pocketSlamLiveSim?: Sim }
+      ).__pocketSlamLiveSim = sim;
+
+      const wall: Array<{ x: number; y: number; z: number }> = [];
+      for (let row = 0; row < 4; row++) {
+        for (let col = 0; col < 5; col++) {
+          wall.push({ x: -0.9 + col * 0.45, y: -0.5 + row * 0.35, z: -2.4 });
+        }
+      }
+      // Same ~60° HFOV convention as SlamEngine intrinsics, at 640×480.
+      const fx = 640 / (2 * Math.tan(((60 / 2) * Math.PI) / 180));
+      const fy = fx;
+      const cx = 320;
+      const cy = 240;
+
       const canvas = document.createElement('canvas');
       canvas.width = 640;
       canvas.height = 480;
       const ctx = canvas.getContext('2d')!;
-      let frame = 0;
-      const paint = () => {
-        frame += 1;
+
+      const paint = (camX: number) => {
         ctx.fillStyle = '#1a3038';
         ctx.fillRect(0, 0, 640, 480);
-        // Moving bright blocks so Harris + optical flow have signal
-        for (let i = 0; i < 12; i++) {
-          const x = (40 + i * 45 + frame * 1.2) % 600;
-          const y = 40 + (i % 4) * 90;
+        for (const p of wall) {
+          const lx = p.x - camX;
+          const ly = p.y;
+          const lz = p.z;
+          if (lz >= -1e-6) continue;
+          const u = cx + fx * (lx / -lz);
+          const v = cy + fy * (-ly / -lz);
+          if (u < 8 || u > 632 || v < 8 || v > 472) continue;
           ctx.fillStyle = '#e8f0ff';
-          ctx.fillRect(x, y, 18, 18);
+          ctx.fillRect(u - 11, v - 11, 22, 22);
+          ctx.fillStyle = '#1a3038';
+          ctx.fillRect(u - 4, v - 4, 8, 8);
         }
-        requestAnimationFrame(paint);
       };
-      paint();
 
-      const stream = canvas.captureStream(30);
+      paint(0);
+
       const mediaDevices = navigator.mediaDevices;
-      mediaDevices.getUserMedia = async () => stream;
+      mediaDevices.getUserMedia = async () => {
+        sim.t0 = performance.now();
+        const tick = () => {
+          const t0 = sim.t0;
+          if (t0 != null) {
+            const tSec = (performance.now() - t0) / 1000;
+            paint(sim.truePosX(tSec));
+          }
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+        return canvas.captureStream(30);
+      };
     });
 
     await page.goto('./');
     await page.getByRole('button', { name: /Start Scanning/i }).click();
 
-    // Drive DeviceMotion / DeviceOrientation while the live loop runs.
+    // Desktop Chromium reports portrait screen angle 0 with a landscape
+    // getUserMedia buffer, so auto upright correction applies +90° CW. Our
+    // wall projection is already upright in the buffer (sensor-sim style), so
+    // lock Rot to 0° and reset before driving the timed motion profile.
+    await expect(page.getByRole('button', { name: /Rot auto/i })).toBeVisible();
+    await page.getByRole('button', { name: /Rot auto/i }).click();
+    await expect(page.getByRole('button', { name: /Rot 0°/i })).toBeVisible();
+    await page.getByRole('button', { name: /^Reset$/i }).click();
+
+    // Drive DeviceMotion / DeviceOrientation in lockstep with the shared sim clock.
     await page.evaluate(async () => {
-      const fire = (i: number) => {
+      const sim = (
+        window as unknown as {
+          __pocketSlamLiveSim?: {
+            t0: number | null;
+            trueAccelX: (tSec: number) => number;
+          };
+        }
+      ).__pocketSlamLiveSim;
+      if (!sim) throw new Error('live sim missing');
+
+      for (let i = 0; i < 200 && sim.t0 == null; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      if (sim.t0 == null) throw new Error('live sim never started');
+
+      // Restart the motion/paint clock after Rot lock + Reset.
+      sim.t0 = performance.now();
+      const endMs = sim.t0 + 5000;
+      while (performance.now() < endMs) {
+        const tSec = (performance.now() - sim.t0) / 1000;
+        const ax = sim.trueAccelX(tSec);
         const motion = new DeviceMotionEvent('devicemotion', {
-          acceleration: { x: 0.15, y: 0, z: 0 },
-          accelerationIncludingGravity: { x: 0.15, y: 9.81, z: 0 },
-          rotationRate: { alpha: 0, beta: 2, gamma: 0 },
+          acceleration: { x: ax, y: 0, z: 0 },
+          accelerationIncludingGravity: { x: ax, y: 9.81, z: 0 },
+          rotationRate: { alpha: 0, beta: 0, gamma: 0 },
           interval: 16,
         } as DeviceMotionEventInit);
+        // Upright portrait phone looking forward (matches VIO unit tests).
         const orient = new DeviceOrientationEvent('deviceorientation', {
-          alpha: i * 0.2,
-          beta: 5,
+          alpha: 0,
+          beta: 90,
           gamma: 0,
           absolute: false,
         } as DeviceOrientationEventInit);
         window.dispatchEvent(motion);
         window.dispatchEvent(orient);
-      };
-      for (let i = 0; i < 90; i++) {
-        fire(i);
-        await new Promise((r) => setTimeout(r, 33));
+        await new Promise((r) => setTimeout(r, 16));
       }
     });
 
@@ -157,7 +243,7 @@ test.describe('Live mode with mocked camera + IMU', () => {
       .toBeGreaterThan(0);
     await expect
       .poll(async () => parseTelemetry(await telemetry.innerText()).points, {
-        timeout: 15_000,
+        timeout: 20_000,
       })
       .toBeGreaterThan(0);
 
