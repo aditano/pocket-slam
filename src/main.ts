@@ -3,6 +3,11 @@ import { DemoRoomWalk } from './slam/demo';
 import { SlamEngine } from './slam/engine';
 import { VisionTracker } from './slam/vision';
 import { CameraPip } from './ui/cameraPip';
+import { drawVideoFrameOriented } from './ui/cameraOrientation';
+import {
+  detectIosRuntime,
+  normalizeDeviceMotionSample,
+} from './ui/deviceMotion';
 import { Hud } from './ui/hud';
 import { MiniMap } from './ui/minimap';
 import { Scene3D } from './ui/scene3d';
@@ -31,6 +36,15 @@ const demo = new DemoRoomWalk();
 const scene = new Scene3D(stage);
 const minimap = new MiniMap(app);
 const pip = new CameraPip(app);
+const isIOS = detectIosRuntime(
+  typeof navigator !== 'undefined'
+    ? {
+        userAgent: navigator.userAgent,
+        maxTouchPoints: navigator.maxTouchPoints,
+        platform: navigator.platform,
+      }
+    : {},
+);
 
 let sensorStatus: SensorStatus = {
   camera: 'pending',
@@ -77,6 +91,10 @@ const hud = new Hud(app, {
     a.click();
     URL.revokeObjectURL(url);
   },
+  onRotateCamera: () => {
+    const state = pip.cycleManualRotation();
+    hud.updateRotateLabel(state.mode, state.steps);
+  },
 });
 
 const startScreen = new StartScreen(app, async ({ mode }) => {
@@ -99,6 +117,9 @@ const startScreen = new StartScreen(app, async ({ mode }) => {
     }
     await pip.attachStream(result.stream);
     pip.setDemoMode(false);
+    // Wait for video metadata so videoWidth/Height drive orientation correctly.
+    await waitForVideoDimensions(pip.getVideo());
+    refreshCameraOrientation();
     engine.setMode('live');
     wireLiveSensors(true);
     wireColorSamplerFromVideo();
@@ -117,32 +138,48 @@ const startScreen = new StartScreen(app, async ({ mode }) => {
   running = true;
 });
 
+function waitForVideoDimensions(video: HTMLVideoElement, timeoutMs = 2000): Promise<void> {
+  if (video.videoWidth > 0 && video.videoHeight > 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      video.removeEventListener('loadedmetadata', done);
+      resolve();
+    };
+    video.addEventListener('loadedmetadata', done);
+    window.setTimeout(done, timeoutMs);
+  });
+}
+
+function refreshCameraOrientation(): void {
+  const size = readStageSize(stage, window.visualViewport);
+  pip.refreshOrientation({
+    screenAngleDeg: getScreenAngleDeg(),
+    viewportWidth: size.width,
+    viewportHeight: size.height,
+  });
+  const steps = pip.getManualSteps();
+  hud.updateRotateLabel(steps == null ? 'auto' : 'manual', steps);
+}
+
 function wireLiveSensors(allowed: boolean): void {
   disposeSensors?.();
   // Only attach after permission granted (or non-iOS where requestPermission is absent).
   disposeSensors = attachSensorListeners(
     {
       onMotion: (e) => {
-        const rr = e.rotationRate;
-        const accel = e.acceleration;
-        const ag = e.accelerationIncludingGravity;
+        const normalized = normalizeDeviceMotionSample(
+          {
+            rotationRate: e.rotationRate,
+            acceleration: e.acceleration,
+            accelerationIncludingGravity: e.accelerationIncludingGravity,
+            interval: e.interval,
+          },
+          { isIOS },
+        );
         latestMotion = {
-          gyro:
-            rr && rr.alpha != null && rr.beta != null && rr.gamma != null
-              ? {
-                  // DeviceMotion rotationRate is deg/s; map iOS body axes → local IMU frame.
-                  // beta→x (pitch rate), gamma→y (roll rate), alpha→z (yaw rate).
-                  x: ((rr.beta ?? 0) * Math.PI) / 180,
-                  y: ((rr.gamma ?? 0) * Math.PI) / 180,
-                  z: ((rr.alpha ?? 0) * Math.PI) / 180,
-                }
-              : undefined,
-          accel:
-            accel && accel.x != null
-              ? { x: accel.x ?? 0, y: accel.y ?? 0, z: accel.z ?? 0 }
-              : undefined,
-          accelIncludingGravity:
-            ag && ag.x != null ? { x: ag.x ?? 0, y: ag.y ?? 0, z: ag.z ?? 0 } : undefined,
+          gyro: normalized.gyro,
+          accel: normalized.accel,
+          accelIncludingGravity: normalized.accelIncludingGravity,
         };
         if (latestMotion.gyro || latestMotion.accel || latestMotion.accelIncludingGravity) {
           if (sensorStatus.gyro === 'pending' && latestMotion.gyro) sensorStatus.gyro = 'ok';
@@ -156,6 +193,9 @@ function wireLiveSensors(allowed: boolean): void {
       },
       onOrientation: (e) => {
         if (e.alpha == null || e.beta == null || e.gamma == null) return;
+        if (!Number.isFinite(e.alpha) || !Number.isFinite(e.beta) || !Number.isFinite(e.gamma)) {
+          return;
+        }
         // DeviceOrientation alpha/beta/gamma (degrees) → VIO via ImuFusion / orientationToQuat.
         latestOrientation = { alpha: e.alpha, beta: e.beta, gamma: e.gamma };
         if (sensorStatus.gyro === 'pending') sensorStatus.gyro = 'ok';
@@ -181,8 +221,15 @@ function wireColorSamplerFromVideo(): void {
 
 function captureVisionFromVideo(): Float32Array | null {
   const video = pip.getVideo();
-  if (!processCtx || video.readyState < 2) return null;
-  processCtx.drawImage(video, 0, 0, processCanvas.width, processCanvas.height);
+  if (!processCtx || video.readyState < 2 || video.videoWidth <= 0) return null;
+  // Same upright rotation as the PiP preview — keeps features aligned with IMU axes.
+  drawVideoFrameOriented(
+    processCtx,
+    video,
+    processCanvas.width,
+    processCanvas.height,
+    pip.getRotationQuarters(),
+  );
   const rgba = processCtx.getImageData(0, 0, processCanvas.width, processCanvas.height).data;
   return VisionTracker.rgbaToGray(rgba, processCanvas.width, processCanvas.height);
 }
@@ -203,14 +250,21 @@ function tick(now: number): void {
       if (vision) lastVisionResult = vision;
     }
   } else if (!engine.isPaused()) {
-    engine.stepImu({
-      timestampMs: now,
-      gyro: latestMotion?.gyro,
-      accel: latestMotion?.accel,
-      accelIncludingGravity: latestMotion?.accelIncludingGravity,
-      orientation: latestOrientation ?? undefined,
-      screenAngleDeg: getScreenAngleDeg(),
-    });
+    // Optical-flow VO assist — critical when iOS acceleration is null / ZUPT-heavy.
+    const meanFlow = lastVisionResult?.meanFlow;
+    engine.stepImu(
+      {
+        timestampMs: now,
+        gyro: latestMotion?.gyro,
+        accel: latestMotion?.accel,
+        accelIncludingGravity: latestMotion?.accelIncludingGravity,
+        orientation: latestOrientation ?? undefined,
+        screenAngleDeg: getScreenAngleDeg(),
+      },
+      meanFlow && (Math.abs(meanFlow.dx) > 1e-4 || Math.abs(meanFlow.dy) > 1e-4)
+        ? meanFlow
+        : undefined,
+    );
 
     const gray = captureVisionFromVideo();
     if (gray) {
@@ -234,6 +288,9 @@ function applyViewportLayout(): void {
     'cover-compact',
     isCompactCoverDisplay(size.width, size.height),
   );
+  if (running && engine.getTelemetry().mode === 'live') {
+    refreshCameraOrientation();
+  }
 }
 
 bindViewportResize({

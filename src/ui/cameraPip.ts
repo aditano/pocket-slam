@@ -1,7 +1,14 @@
 import { VisionFrameResult } from '../slam/vision';
+import {
+  RotationQuarter,
+  resolveCameraRotationQuarters,
+  rotationCssTransform,
+} from './cameraOrientation';
 
 /**
  * Picture-in-picture camera preview with feature dots and optical-flow vectors.
+ * Applies upright orientation correction so foldable / Duo inner displays match
+ * the SLAM frame pipeline (same quarters used by drawVideoFrameOriented).
  */
 export class CameraPip {
   readonly root: HTMLButtonElement;
@@ -10,6 +17,9 @@ export class CameraPip {
   private readonly ctx: CanvasRenderingContext2D;
   private visible = true;
   private usingDemo = false;
+  private rotationQuarters: RotationQuarter = 0;
+  /** null = auto; 0–3 = extra CW quarters on top of auto. */
+  private manualSteps: number | null = null;
 
   constructor(parent: HTMLElement) {
     this.root = document.createElement('button');
@@ -21,6 +31,10 @@ export class CameraPip {
     this.video.playsInline = true;
     this.video.muted = true;
     this.video.autoplay = true;
+    // Older iOS Safari requires the webkit attribute for inline playback.
+    this.video.setAttribute('playsinline', 'true');
+    this.video.setAttribute('webkit-playsinline', 'true');
+    this.video.setAttribute('muted', 'true');
     this.video.className = 'camera-pip-video';
 
     this.overlay = document.createElement('canvas');
@@ -56,6 +70,7 @@ export class CameraPip {
     this.usingDemo = active;
     if (active) {
       this.video.srcObject = null;
+      this.setRotationQuarters(0);
     }
   }
 
@@ -63,8 +78,70 @@ export class CameraPip {
     return this.video;
   }
 
+  getRotationQuarters(): RotationQuarter {
+    return this.rotationQuarters;
+  }
+
+  getManualSteps(): number | null {
+    return this.manualSteps;
+  }
+
+  /** Cycle manual override: auto → +0 → +1 → +2 → +3 → auto. */
+  cycleManualRotation(): { mode: 'auto' | 'manual'; steps: number | null; quarters: RotationQuarter } {
+    if (this.manualSteps == null) {
+      this.manualSteps = 0;
+    } else if (this.manualSteps >= 3) {
+      this.manualSteps = null;
+    } else {
+      this.manualSteps += 1;
+    }
+    this.refreshOrientation();
+    return {
+      mode: this.manualSteps == null ? 'auto' : 'manual',
+      steps: this.manualSteps,
+      quarters: this.rotationQuarters,
+    };
+  }
+
   /**
-   * Draw feature / flow overlay. `vision` coords are in tracker resolution.
+   * Recompute upright rotation from video intrinsics + screen angle.
+   * Call on orientationchange / resize / after stream metadata loads.
+   */
+  refreshOrientation(opts?: {
+    screenAngleDeg?: number;
+    viewportWidth?: number;
+    viewportHeight?: number;
+  }): RotationQuarter {
+    const screenAngleDeg =
+      opts?.screenAngleDeg ??
+      (typeof screen !== 'undefined' && typeof screen.orientation?.angle === 'number'
+        ? screen.orientation.angle
+        : ((typeof window !== 'undefined' ? (window.orientation as number | undefined) : 0) ?? 0));
+
+    const quarters = resolveCameraRotationQuarters({
+      videoWidth: this.video.videoWidth || 640,
+      videoHeight: this.video.videoHeight || 480,
+      screenAngleDeg,
+      viewportWidth: opts?.viewportWidth,
+      viewportHeight: opts?.viewportHeight,
+      manualSteps: this.manualSteps,
+    });
+    this.setRotationQuarters(quarters);
+    return quarters;
+  }
+
+  setRotationQuarters(quarters: RotationQuarter): void {
+    this.rotationQuarters = quarters;
+    // Only the video buffer needs CSS rotation. Overlay draws upright vision
+    // coords (same space as drawVideoFrameOriented), so it must stay unrotated.
+    this.video.style.transformOrigin = 'center center';
+    this.video.style.transform = rotationCssTransform(quarters);
+    this.overlay.style.transform = 'none';
+  }
+
+  /**
+   * Draw feature / flow overlay. `vision` coords are in tracker resolution
+   * (already upright — same orientation as the rotated preview).
    */
   drawOverlay(vision: VisionFrameResult | null): void {
     const { ctx, overlay } = this;

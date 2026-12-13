@@ -125,7 +125,7 @@ export class ImuFusion {
   }
 
   private updateOrientation(sample: ImuSample, dt: number): void {
-    if (sample.orientation) {
+    if (sample.orientation && isFiniteOrientation(sample.orientation)) {
       const fromDevice = orientationToQuat(
         sample.orientation.alpha,
         sample.orientation.beta,
@@ -146,14 +146,16 @@ export class ImuFusion {
       }
     }
 
-    if (sample.gyro && dt > 0) {
-      this.orientation = integrateGyro(this.orientation, sample.gyro, dt);
+    const gyro = finiteVec3OrNull(sample.gyro);
+    if (gyro && dt > 0) {
+      this.orientation = integrateGyro(this.orientation, gyro, dt);
       this.hasOrientationSeed = true;
     }
 
     // Soft gravity alignment when accelIncludingGravity is present
-    if (sample.accelIncludingGravity && dt > 0) {
-      const gDevice = vNorm(sample.accelIncludingGravity);
+    const ag = finiteVec3OrNull(sample.accelIncludingGravity);
+    if (ag && dt > 0) {
+      const gDevice = vNorm(ag);
       const gWorldEst = qRotate(this.orientation, gDevice);
       const target = vec3(0, 1, 0);
       const err = cross(gWorldEst, target);
@@ -168,15 +170,18 @@ export class ImuFusion {
   private updateTranslation(sample: ImuSample, dt: number, visualDelta?: Vec3): void {
     if (dt <= 0) return;
 
-    let linear = sample.accel;
-    if (!linear && sample.accelIncludingGravity) {
+    let linear = finiteVec3OrNull(sample.accel) ?? undefined;
+    const ag = finiteVec3OrNull(sample.accelIncludingGravity);
+    if (!linear && ag) {
       const gWorld = vec3(0, this.opts.gravity, 0);
       const gInDevice = qRotate(qConj(this.orientation), gWorld);
-      linear = vSub(sample.accelIncludingGravity, gInDevice);
+      linear = vSub(ag, gInDevice);
     }
 
+    const safeVisual = finiteVec3OrNull(visualDelta) ?? undefined;
+
     if (!linear) {
-      this.applyZuptAndVisual(vec3(), dt, visualDelta);
+      this.applyZuptAndVisual(vec3(), dt, safeVisual);
       return;
     }
 
@@ -184,8 +189,14 @@ export class ImuFusion {
     const worldAccel = qRotate(this.orientation, filtered);
 
     this.velocity = vAdd(this.velocity, vScale(worldAccel, dt));
-    this.applyZuptAndVisual(filtered, dt, visualDelta);
+    this.applyZuptAndVisual(filtered, dt, safeVisual);
     this.position = vAdd(this.position, vScale(this.velocity, dt));
+
+    // Keep pose finite even if a bad sample slipped through
+    if (!isFiniteVec3(this.position) || !isFiniteVec3(this.velocity)) {
+      this.position = vec3();
+      this.velocity = vec3();
+    }
   }
 
   private applyZuptAndVisual(deviceAccel: Vec3, dt: number, visualDelta?: Vec3): void {
@@ -220,6 +231,19 @@ function cross(a: Vec3, b: Vec3): Vec3 {
     y: a.z * b.x - a.x * b.z,
     z: a.x * b.y - a.y * b.x,
   };
+}
+
+function isFiniteVec3(v: Vec3): boolean {
+  return Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z);
+}
+
+function finiteVec3OrNull(v: Vec3 | undefined | null): Vec3 | null {
+  if (!v) return null;
+  return isFiniteVec3(v) ? v : null;
+}
+
+function isFiniteOrientation(o: { alpha: number; beta: number; gamma: number }): boolean {
+  return Number.isFinite(o.alpha) && Number.isFinite(o.beta) && Number.isFinite(o.gamma);
 }
 
 /** Convenience: convert pose orientation to Three-friendly tuples. */

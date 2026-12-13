@@ -4,3 +4,7 @@ dist
 *.local
 coverage
 .vite
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
