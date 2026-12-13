@@ -43,12 +43,20 @@ export class StartScreen {
       btn.addEventListener('click', async () => {
         const mode = btn.dataset.action === 'demo' ? 'demo' : 'live';
         btn.disabled = true;
-        status.textContent = mode === 'live' ? 'Requesting camera & sensors…' : 'Loading demo room…';
+        status.classList.remove('error');
+        status.textContent =
+          mode === 'live'
+            ? 'Requesting Motion & Orientation, then camera…'
+            : 'Loading demo room…';
         try {
           await onStart({ mode });
         } catch (err) {
-          status.textContent = err instanceof Error ? err.message : 'Failed to start';
-          btn.disabled = false;
+          status.textContent = err instanceof Error ? err.message : 'Failed to start — tap to retry';
+          status.classList.add('error');
+          // Re-enable actions so user can retry or fall back to Demo Room Walk
+          this.root.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((b) => {
+            b.disabled = false;
+          });
         }
       });
     });
