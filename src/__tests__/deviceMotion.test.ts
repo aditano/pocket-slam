@@ -26,7 +26,7 @@ describe('iOS DeviceMotion interval units', () => {
 });
 
 describe('iOS acceleration sign / null handling', () => {
-  it('converts rotationRate from deg/s to rad/s with beta→x, gamma→y, alpha→z', () => {
+  it('converts rotationRate from deg/s to rad/s with beta→x, gamma→y, alpha→z on non-iOS (W3C)', () => {
     const sample = normalizeDeviceMotionSample(
       {
         rotationRate: { alpha: 180, beta: 90, gamma: 0 },
@@ -40,6 +40,27 @@ describe('iOS acceleration sign / null handling', () => {
     expect(sample.gyro!.y).toBeCloseTo(0, 5);
     expect(sample.gyro!.z).toBeCloseTo(Math.PI, 5);
     expect(sample.accel).toEqual({ x: 0.1, y: 0, z: 0 });
+  });
+
+  it('maps iOS Safari rotationRate alpha→x, beta→y, gamma→z and negates linear acceleration', () => {
+    // WebKit WebCoreMotionManager.mm passes CoreMotion (x, y, z) into (alpha, beta, gamma)
+    // and forwards CoreMotion userAcceleration * g with inverted sign vs W3C.
+    const sample = normalizeDeviceMotionSample(
+      {
+        rotationRate: { alpha: 90, beta: 180, gamma: -45 },
+        acceleration: { x: -0.5, y: 0.25, z: 9.81 },
+        accelerationIncludingGravity: { x: 0, y: 0, z: 0 }, // free fall on iOS: userAccel=+g, grav=-g
+        interval: 0.016,
+      },
+      { isIOS: true },
+    );
+    expect(sample.gyro!.x).toBeCloseTo(Math.PI / 2, 5);
+    expect(sample.gyro!.y).toBeCloseTo(Math.PI, 5);
+    expect(sample.gyro!.z).toBeCloseTo(-Math.PI / 4, 5);
+    expect(sample.accel!.x).toBeCloseTo(0.5, 5);
+    expect(sample.accel!.y).toBeCloseTo(-0.25, 5);
+    expect(sample.accel!.z).toBeCloseTo(-9.81, 5);
+    expect(sample.accelIncludingGravity!.z).toBeCloseTo(0, 5);
   });
 
   it('negates accelerationIncludingGravity on iOS (W3C vs Safari sign flip)', () => {
