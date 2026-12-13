@@ -79,4 +79,31 @@ describe('Vision feature detection', () => {
     expect(gray[0]).toBeCloseTo(0.299 * 255, 0);
     expect(gray[1]).toBeCloseTo(0.587 * 255, 0);
   });
+
+  it('rejects tracks that fail forward-backward consistency', () => {
+    const w = 80;
+    const h = 60;
+    const tracker = new VisionTracker({
+      width: w,
+      height: h,
+      maxFeatures: 8,
+      minScore: 5,
+      detectInterval: 99,
+      searchRadius: 4,
+      patchRadius: 2,
+      fbMaxErrorPx: 1.5,
+    });
+
+    const frame0 = makeBlank(w, h, 35);
+    paintCorner(frame0, w, h, 30, 25);
+    tracker.processGray(frame0);
+
+    // Second frame: corner vanishes (occlusion) — FB check should drop the track
+    const frame1 = makeBlank(w, h, 35);
+    paintCorner(frame1, w, h, 55, 40); // unrelated corner elsewhere
+    const result = tracker.processGray(frame1);
+    // Original feature at (30,25) should not survive as a confident track to a wrong match
+    const survivors = result.features.filter((f) => f.age > 0 && f.prevX === 30 && f.prevY === 25);
+    expect(survivors.length).toBe(0);
+  });
 });

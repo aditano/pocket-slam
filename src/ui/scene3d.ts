@@ -133,7 +133,8 @@ export class Scene3D {
   }
 
   syncFromEngine(engine: SlamEngine): void {
-    const attrs = engine.map.toBufferAttributes();
+    // Prefer multi-observation voxels so isolated floaters don't clutter the map
+    const attrs = engine.map.toBufferAttributes({ preferMultiObs: true, minHits: 2 });
     const count = syncPointCloudBuffers(
       this.positionsAttr,
       this.colorsAttr,

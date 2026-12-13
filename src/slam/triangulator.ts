@@ -37,10 +37,10 @@ export interface TriangulationOptions {
 }
 
 const DEFAULTS: Required<TriangulationOptions> = {
-  minParallaxDeg: 1.5,
-  maxDepth: 12,
-  minDepth: 0.15,
-  maxReprojErrorPx: 4,
+  minParallaxDeg: 2.0,
+  maxDepth: 14,
+  minDepth: 0.25,
+  maxReprojErrorPx: 2.5,
 };
 
 /**
@@ -69,23 +69,31 @@ export function triangulateMidpoint(
   const mid = closestPointsMidpoint(originA, dirA, originB, dirB);
   if (!mid) return null;
 
-  // Cheirality: point in front of both cameras
+  // Cheirality: point in front of both cameras (ray + camera-frame Z)
   const toA = vSub(mid, originA);
   const toB = vSub(mid, originB);
   if (vDot(toA, dirA) <= 0 || vDot(toB, dirB) <= 0) return null;
+
+  const localA = qRotate(qConj(poseA.orientation), toA);
+  const localB = qRotate(qConj(poseB.orientation), toB);
+  // Looking along −Z → positive depth is −z
+  const zA = -localA.z;
+  const zB = -localB.z;
+  if (zA < opts.minDepth || zB < opts.minDepth) return null;
+  if (zA > opts.maxDepth || zB > opts.maxDepth) return null;
 
   const depthA = vLen(toA);
   const depthB = vLen(toB);
   const depth = 0.5 * (depthA + depthB);
   if (depth < opts.minDepth || depth > opts.maxDepth) return null;
 
+  // Ray-angle parallax between the two viewing rays (primary gate)
   const parallaxDeg = angleDeg(dirA, dirB);
-  // Also consider baseline parallax via angle between lines of sight to mid
   const losParallax = angleDeg(vNorm(toA), vNorm(toB));
   const parallax = Math.max(parallaxDeg, losParallax);
   if (parallax < opts.minParallaxDeg) return null;
 
-  // Reprojection check
+  // Reprojection check into BOTH keyframes
   const reprojA = projectPoint(mid, poseA, K);
   const reprojB = projectPoint(mid, poseB, K);
   if (!reprojA || !reprojB) return null;

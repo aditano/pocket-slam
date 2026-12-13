@@ -250,21 +250,17 @@ function tick(now: number): void {
       if (vision) lastVisionResult = vision;
     }
   } else if (!engine.isPaused()) {
-    // Optical-flow VO assist — critical when iOS acceleration is null / ZUPT-heavy.
-    const meanFlow = lastVisionResult?.meanFlow;
-    engine.stepImu(
-      {
-        timestampMs: now,
-        gyro: latestMotion?.gyro,
-        accel: latestMotion?.accel,
-        accelIncludingGravity: latestMotion?.accelIncludingGravity,
-        orientation: latestOrientation ?? undefined,
-        screenAngleDeg: getScreenAngleDeg(),
-      },
-      meanFlow && (Math.abs(meanFlow.dx) > 1e-4 || Math.abs(meanFlow.dy) > 1e-4)
-        ? meanFlow
-        : undefined,
-    );
+    // VO assist is published internally by stepVision after IMU-based derotation.
+    // Never feed raw meanFlow here — pure rotation creates large pixel motion
+    // that would fake a baseline and triangulate junk depths.
+    engine.stepImu({
+      timestampMs: now,
+      gyro: latestMotion?.gyro,
+      accel: latestMotion?.accel,
+      accelIncludingGravity: latestMotion?.accelIncludingGravity,
+      orientation: latestOrientation ?? undefined,
+      screenAngleDeg: getScreenAngleDeg(),
+    });
 
     const gray = captureVisionFromVideo();
     if (gray) {

@@ -1,5 +1,11 @@
 import { ImuFusion, ImuSample, ImuPose } from './imu';
-import { Quat, Vec3, qRotate, vLen, vSub, vec3 } from './math';
+import { Quat, Vec3, qRotate, vAdd, vDot, vLen, vNorm, vScale, vSub } from './math';
+import {
+  derotateOpticalFlow,
+  estimateTranslation2PtRansac,
+  relativeRotation,
+  translationalFlowToWorldDelta,
+} from './motion';
 import {
   CameraIntrinsics,
   CameraPose,
@@ -7,7 +13,7 @@ import {
   estimateIntrinsics,
   triangulateMatches,
 } from './triangulator';
-import { VisionFrameResult, VisionTracker } from './vision';
+import { TrackedFeature, VisionFrameResult, VisionTracker } from './vision';
 import { MapPoint, VoxelMap } from './voxelMap';
 
 export interface Keyframe {
@@ -41,6 +47,11 @@ export type TrajectoryPoint = { x: number; y: number; z: number; t: number };
 
 /**
  * Orchestrates IMU fusion, visual tracking, keyframing, triangulation, and voxel map.
+ *
+ * Critical geometric invariants:
+ * 1. Optical flow is derotated with IMU R_rel before any translation / VO assist.
+ * 2. Pure rotation MUST NOT fabricate baseline or trigger triangulation.
+ * 3. Triangulation requires real baseline + parallax / reprojection / cheirality gates.
  */
 export class SlamEngine {
   readonly imu: ImuFusion;
@@ -63,22 +74,29 @@ export class SlamEngine {
   private colorSampler: ((u: number, v: number) => { r: number; g: number; b: number }) | null =
     null;
 
+  /** Orientation at the previous vision frame (for flow derotation). */
+  private prevVisionOrientation: Quat | null = null;
+  /** Derotated world-frame VO delta waiting to be consumed by stepImu. */
+  private pendingVisualDelta: Vec3 | null = null;
+  private framesSincePrune = 0;
+
   constructor(options: SlamEngineOptions = {}) {
     const vw = options.visionWidth ?? 160;
     const vh = options.visionHeight ?? 120;
     this.imu = new ImuFusion({
-      // Slightly less aggressive ZUPT so gentle handheld indoor motion accumulates baseline
-      zuptSpeedThreshold: 0.06,
-      zuptAccelThreshold: 0.28,
-      visualBlend: 0.45,
+      zuptSpeedThreshold: 0.08,
+      zuptAccelThreshold: 0.35,
+      // Lower blend — derotated flow is trusted only as a gentle assist
+      visualBlend: 0.28,
     });
-    this.vision = new VisionTracker({ width: vw, height: vh, searchRadius: 8 });
-    this.map = new VoxelMap({ resolution: options.voxelResolution ?? 0.045 });
+    this.vision = new VisionTracker({ width: vw, height: vh, searchRadius: 8, fbMaxErrorPx: 1.5 });
+    this.map = new VoxelMap({ resolution: options.voxelResolution ?? 0.04 });
     this.intrinsics = estimateIntrinsics(vw, vh, 60);
     this.visionPeriodMs = 1000 / (options.visionHz ?? 18);
-    // Handheld indoor: shorter translation baseline so second KF arrives quickly
-    this.kfTrans = options.keyframeTranslation ?? 0.05;
-    this.kfRotDeg = options.keyframeRotationDeg ?? 8;
+    // Require genuine handheld translation before triangulating (~0.12 m
+    // yields ≥2° parallax on surfaces within ~3.5 m).
+    this.kfTrans = options.keyframeTranslation ?? 0.12;
+    this.kfRotDeg = options.keyframeRotationDeg ?? 15;
     this.lastPose = this.imu.getPose();
   }
 
@@ -111,6 +129,9 @@ export class SlamEngine {
     this.frameTimes = [];
     this.imuTimestamps = [];
     this.lastPose = this.imu.getPose();
+    this.prevVisionOrientation = null;
+    this.pendingVisualDelta = null;
+    this.framesSincePrune = 0;
   }
 
   /** Directly set fused pose (used by demo ground-truth walk). */
@@ -140,7 +161,7 @@ export class SlamEngine {
   }
 
   getMapPoints(): MapPoint[] {
-    return this.map.getPoints();
+    return this.map.getRenderablePoints(2, 1);
   }
 
   getTelemetry(): EngineTelemetry {
@@ -163,21 +184,18 @@ export class SlamEngine {
   }
 
   /**
-   * Feed an IMU sample. Optionally pass mean optical-flow (pixels) for visual odometry assist.
+   * Feed an IMU sample.
+   *
+   * `meanFlowPx` is accepted for API compatibility but **ignored** when raw:
+   * rotational optical flow at the image periphery looks like translation and
+   * would fabricate a fake baseline. Translational VO assist comes only from
+   * per-feature derotation published by `stepVision` / `injectTrackedFrameForTest`.
    */
-  stepImu(sample: ImuSample, meanFlowPx?: { dx: number; dy: number }): ImuPose {
+  stepImu(sample: ImuSample, _meanFlowPx?: { dx: number; dy: number }): ImuPose {
     if (this.paused) return this.imu.getPose();
 
-    let visualDelta: Vec3 | undefined;
-    if (meanFlowPx) {
-      // Rough scale: convert pixel flow to meters using assumed depth ~1.5m
-      const depth = 1.5;
-      const dx = (meanFlowPx.dx / this.intrinsics.fx) * depth;
-      const dy = -(meanFlowPx.dy / this.intrinsics.fy) * depth;
-      const local = vec3(-dx, -dy, 0); // image right/down → camera
-      const pose = this.imu.getPose();
-      visualDelta = qRotate(pose.orientation, local);
-    }
+    const visualDelta = this.pendingVisualDelta ?? undefined;
+    this.pendingVisualDelta = null;
 
     const pose = this.imu.update(sample, visualDelta);
     this.lastPose = pose;
@@ -207,8 +225,33 @@ export class SlamEngine {
     this.lastVisionMs = timestampMs;
 
     const result = this.vision.processGray(gray);
-    this.maybeKeyframe(result, timestampMs);
+    this.applyVisionGeometry(result, timestampMs);
     return result;
+  }
+
+  /**
+   * Test helper: inject already-tracked features (skip gray detection) so
+   * geometric unit tests can drive keyframing / triangulation deterministically.
+   */
+  injectTrackedFrameForTest(features: TrackedFeature[], timestampMs: number): void {
+    const result: VisionFrameResult = {
+      features: features.map((f) => ({ ...f })),
+      flow: features.map((f) => ({ x0: f.prevX, y0: f.prevY, x1: f.x, y1: f.y })),
+      meanFlow: (() => {
+        let dx = 0;
+        let dy = 0;
+        for (const f of features) {
+          dx += f.x - f.prevX;
+          dy += f.y - f.prevY;
+        }
+        const n = features.length || 1;
+        return { dx: dx / n, dy: dy / n };
+      })(),
+      width: this.vision.width,
+      height: this.vision.height,
+    };
+    this.lastVisionMs = timestampMs;
+    this.applyVisionGeometry(result, timestampMs);
   }
 
   /** Force-insert synthetic map points (used by demo seeding). */
@@ -216,6 +259,38 @@ export class SlamEngine {
     points: Array<{ position: Vec3; color: { r: number; g: number; b: number } }>,
   ): void {
     this.map.insertMany(points);
+  }
+
+  private applyVisionGeometry(result: VisionFrameResult, timestampMs: number): void {
+    const ori = this.lastPose.orientation;
+
+    if (this.prevVisionOrientation && result.flow.length > 0) {
+      const Rrel = relativeRotation(this.prevVisionOrientation, ori);
+      const derot = derotateOpticalFlow(result.flow, Rrel, this.intrinsics);
+      const mag = Math.hypot(derot.meanTransFlow.dx, derot.meanTransFlow.dy);
+      // Only publish VO assist when residual flow survives derotation
+      if (mag > 0.4) {
+        this.pendingVisualDelta = translationalFlowToWorldDelta(
+          derot.meanTransFlow,
+          ori,
+          this.intrinsics,
+        );
+      } else {
+        this.pendingVisualDelta = null;
+      }
+    }
+
+    this.prevVisionOrientation = { ...ori };
+    this.maybeKeyframe(result, timestampMs);
+
+    this.framesSincePrune += 1;
+    if (this.framesSincePrune >= 12) {
+      this.framesSincePrune = 0;
+      // Keep young maps dense; once enough multi-obs exist, drop floaters
+      if (this.map.size > 40) {
+        this.map.pruneIsolated(2);
+      }
+    }
   }
 
   private maybeKeyframe(result: VisionFrameResult, timestampMs: number): void {
@@ -234,7 +309,13 @@ export class SlamEngine {
     const trans = vLen(vSub(camPose.position, prev.pose.position));
     const rot = quatAngleDeg(prev.pose.orientation, camPose.orientation);
 
-    if (trans < this.kfTrans && rot < this.kfRotDeg) return;
+    // Pure rotation: optionally refresh the feature set, NEVER triangulate.
+    if (trans < this.kfTrans) {
+      if (rot >= this.kfRotDeg) {
+        this.addKeyframe(camPose, result, timestampMs);
+      }
+      return;
+    }
 
     const kf = this.addKeyframe(camPose, result, timestampMs);
     this.triangulateAgainst(prev, kf);
@@ -266,6 +347,9 @@ export class SlamEngine {
   }
 
   private triangulateAgainst(prev: Keyframe, curr: Keyframe): void {
+    const baseline = vLen(vSub(curr.pose.position, prev.pose.position));
+    if (baseline < this.kfTrans * 0.85) return;
+
     const prevById = new Map(prev.features.map((f) => [f.id, f]));
     const matches: Array<{ a: ImagePoint; b: ImagePoint }> = [];
     for (const f of curr.features) {
@@ -273,14 +357,46 @@ export class SlamEngine {
       if (!a) continue;
       matches.push({ a, b: f });
     }
-    if (matches.length === 0) return;
+    if (matches.length < 2) return;
 
-    // Slightly looser filters for noisy handheld VIO on phones / foldables
-    const points = triangulateMatches(prev.pose, curr.pose, matches, this.intrinsics, {
-      minParallaxDeg: 0.8,
-      maxDepth: 12,
-      minDepth: 0.15,
-      maxReprojErrorPx: 7,
+    const Rrel = relativeRotation(prev.pose.orientation, curr.pose.orientation);
+    const corr = matches.map((m) => ({
+      u0: m.a.u,
+      v0: m.a.v,
+      u1: m.b.u,
+      v1: m.b.v,
+    }));
+    const est = estimateTranslation2PtRansac(corr, Rrel, this.intrinsics, {
+      iterations: 48,
+      threshPx: 2.5,
+    });
+
+    let filtered = matches;
+    let poseB = curr.pose;
+
+    if (est && est.inlierCount >= 2) {
+      filtered = matches.filter((_, i) => est.inlierMask[i]);
+      // tHat is in the current camera frame: t = R_curr^{-1} (c_prev - c_curr)
+      // ⇒ c_curr - c_prev = -R_curr * tHat  (flip to match IMU baseline sign)
+      const tWorldImu = vSub(curr.pose.position, prev.pose.position);
+      const tWorldFromEpipolar = vScale(qRotate(curr.pose.orientation, est.tHat), -1);
+      if (baseline > 1e-4 && vLen(tWorldFromEpipolar) > 1e-9) {
+        const dir =
+          vDot(tWorldFromEpipolar, tWorldImu) < 0
+            ? vScale(tWorldFromEpipolar, -1)
+            : tWorldFromEpipolar;
+        poseB = {
+          position: vAdd(prev.pose.position, vScale(vNorm(dir), baseline)),
+          orientation: curr.pose.orientation,
+        };
+      }
+    }
+
+    const points = triangulateMatches(prev.pose, poseB, filtered, this.intrinsics, {
+      minParallaxDeg: 2.0,
+      maxDepth: 14,
+      minDepth: 0.25,
+      maxReprojErrorPx: 2.5,
     });
 
     for (const p of points) {
@@ -290,7 +406,6 @@ export class SlamEngine {
 }
 
 function quatAngleDeg(a: Quat, b: Quat): number {
-  // angle = 2 * acos(|qa · qb|)
   const dot = Math.abs(a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w);
   const c = Math.min(1, Math.max(-1, dot));
   return (2 * Math.acos(c) * 180) / Math.PI;

@@ -39,6 +39,8 @@ export interface VisionTrackerOptions {
   searchRadius?: number;
   detectInterval?: number;
   minScore?: number;
+  /** Forward-backward KLT threshold in pixels (reject if exceeded). */
+  fbMaxErrorPx?: number;
 }
 
 const DEFAULTS: Required<VisionTrackerOptions> = {
@@ -51,6 +53,7 @@ const DEFAULTS: Required<VisionTrackerOptions> = {
   searchRadius: 6,
   detectInterval: 3,
   minScore: 20,
+  fbMaxErrorPx: 1.5,
 };
 
 /**
@@ -232,7 +235,7 @@ export class VisionTracker {
     next: Float32Array,
     feats: TrackedFeature[],
   ): { features: TrackedFeature[]; flow: FlowVector[]; meanDx: number; meanDy: number } {
-    const { patchRadius: r, searchRadius: s } = this.opts;
+    const { patchRadius: r, searchRadius: s, fbMaxErrorPx } = this.opts;
     const tracked: TrackedFeature[] = [];
     const flow: FlowVector[] = [];
     let sumDx = 0;
@@ -243,6 +246,12 @@ export class VisionTracker {
       if (!result) continue;
       const { x, y, residual } = result;
       if (residual > 40 * (2 * r + 1) * (2 * r + 1)) continue;
+
+      // Bidirectional (forward-backward) check — reject inconsistent tracks.
+      const back = this.trackOne(next, prev, x, y, r, s);
+      if (!back) continue;
+      const fbErr = Math.hypot(back.x - f.x, back.y - f.y);
+      if (fbErr > fbMaxErrorPx) continue;
 
       const dx = x - f.x;
       const dy = y - f.y;
