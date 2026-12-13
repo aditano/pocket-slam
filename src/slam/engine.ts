@@ -76,8 +76,13 @@ export class SlamEngine {
 
   /** Orientation at the previous vision frame (for flow derotation). */
   private prevVisionOrientation: Quat | null = null;
+  /** Timestamp of the previous vision frame (for metric VO velocity scaling). */
+  private prevVisionTimestampMs: number | null = null;
   /** Derotated world-frame VO delta waiting to be consumed by stepImu. */
-  private pendingVisualDelta: Vec3 | null = null;
+  private pendingVisualDelta: { delta: Vec3; dtSec: number } | null = null;
+  /** Visual motion state from the latest tracked vision frame (held briefly between vision frames). */
+  private lastVisualMotion: 'unknown' | 'stationary' | 'moving' = 'unknown';
+  private lastVisualMotionMs = -Infinity;
   private framesSincePrune = 0;
 
   constructor(options: SlamEngineOptions = {}) {
@@ -85,7 +90,7 @@ export class SlamEngine {
     const vh = options.visionHeight ?? 120;
     this.imu = new ImuFusion({
       zuptSpeedThreshold: 0.08,
-      zuptAccelThreshold: 0.35,
+      zuptAccelThreshold: 0.28,
       // Lower blend — derotated flow is trusted only as a gentle assist
       visualBlend: 0.28,
     });
@@ -130,7 +135,10 @@ export class SlamEngine {
     this.imuTimestamps = [];
     this.lastPose = this.imu.getPose();
     this.prevVisionOrientation = null;
+    this.prevVisionTimestampMs = null;
     this.pendingVisualDelta = null;
+    this.lastVisualMotion = 'unknown';
+    this.lastVisualMotionMs = -Infinity;
     this.framesSincePrune = 0;
   }
 
@@ -194,10 +202,23 @@ export class SlamEngine {
   stepImu(sample: ImuSample, _meanFlowPx?: { dx: number; dy: number }): ImuPose {
     if (this.paused) return this.imu.getPose();
 
-    const visualDelta = this.pendingVisualDelta ?? undefined;
+    const pending = this.pendingVisualDelta;
     this.pendingVisualDelta = null;
+    const visionFresh = sample.timestampMs - this.lastVisualMotionMs <= 200;
+    const visualStationary = visionFresh && this.lastVisualMotion === 'stationary';
+    const visualMoving = visionFresh && this.lastVisualMotion === 'moving';
 
-    const pose = this.imu.update(sample, visualDelta);
+    const visualHint =
+      pending || visualStationary || visualMoving
+        ? {
+            delta: pending?.delta,
+            dtSec: pending?.dtSec,
+            stationary: visualStationary && !pending,
+            moving: visualMoving || Boolean(pending),
+          }
+        : undefined;
+
+    const pose = this.imu.update(sample, visualHint);
     this.lastPose = pose;
     this.trajectory.push({
       x: pose.position.x,
@@ -263,24 +284,43 @@ export class SlamEngine {
 
   private applyVisionGeometry(result: VisionFrameResult, timestampMs: number): void {
     const ori = this.lastPose.orientation;
+    const visualDtSec =
+      this.prevVisionTimestampMs != null
+        ? Math.max(0.005, Math.min(0.25, (timestampMs - this.prevVisionTimestampMs) / 1000))
+        : this.visionPeriodMs / 1000;
 
     if (this.prevVisionOrientation && result.flow.length > 0) {
       const Rrel = relativeRotation(this.prevVisionOrientation, ori);
       const derot = derotateOpticalFlow(result.flow, Rrel, this.intrinsics);
-      const mag = Math.hypot(derot.meanTransFlow.dx, derot.meanTransFlow.dy);
-      // Only publish VO assist when residual flow survives derotation
-      if (mag > 0.4) {
-        this.pendingVisualDelta = translationalFlowToWorldDelta(
-          derot.meanTransFlow,
-          ori,
-          this.intrinsics,
-        );
+      const meanMag = Math.hypot(derot.meanTransFlow.dx, derot.meanTransFlow.dy);
+      const medianMag = medianFlowMag(derot.transFlows);
+
+      if (result.flow.length >= 4 && medianMag < 0.45 && meanMag < 0.35) {
+        // Tracked features match pure rotation / stillness → lock IMU against drift
+        this.lastVisualMotion = 'stationary';
+        this.lastVisualMotionMs = timestampMs;
+        this.pendingVisualDelta = null;
+      } else if (meanMag > 0.4 || medianMag > 0.65) {
+        // Tracked features show genuine derotated translational parallax
+        this.lastVisualMotion = 'moving';
+        this.lastVisualMotionMs = timestampMs;
+        this.pendingVisualDelta =
+          meanMag > 0.4
+            ? {
+                delta: translationalFlowToWorldDelta(derot.meanTransFlow, ori, this.intrinsics),
+                dtSec: visualDtSec,
+              }
+            : null;
       } else {
+        this.lastVisualMotion = 'unknown';
         this.pendingVisualDelta = null;
       }
+    } else if (result.flow.length === 0) {
+      this.lastVisualMotion = 'unknown';
     }
 
     this.prevVisionOrientation = { ...ori };
+    this.prevVisionTimestampMs = timestampMs;
     this.maybeKeyframe(result, timestampMs);
 
     this.framesSincePrune += 1;
@@ -309,8 +349,11 @@ export class SlamEngine {
     const trans = vLen(vSub(camPose.position, prev.pose.position));
     const rot = quatAngleDeg(prev.pose.orientation, camPose.orientation);
 
-    // Pure rotation: optionally refresh the feature set, NEVER triangulate.
-    if (trans < this.kfTrans) {
+    // Pure rotation or visually confirmed stillness: optionally refresh features, NEVER triangulate.
+    if (
+      trans < this.kfTrans ||
+      (this.lastVisualMotion === 'stationary' && result.flow.length >= 4)
+    ) {
       if (rot >= this.kfRotDeg) {
         this.addKeyframe(camPose, result, timestampMs);
       }
@@ -360,6 +403,16 @@ export class SlamEngine {
     if (matches.length < 2) return;
 
     const Rrel = relativeRotation(prev.pose.orientation, curr.pose.orientation);
+    // Reject fake drifted baselines that lack real derotated visual disparity
+    const kfFlow = matches.map((m) => ({
+      x0: m.a.u,
+      y0: m.a.v,
+      x1: m.b.u,
+      y1: m.b.v,
+    }));
+    const kfDerot = derotateOpticalFlow(kfFlow, Rrel, this.intrinsics);
+    if (medianFlowMag(kfDerot.transFlows) < 0.75) return;
+
     const corr = matches.map((m) => ({
       u0: m.a.u,
       v0: m.a.v,
@@ -370,26 +423,25 @@ export class SlamEngine {
       iterations: 48,
       threshPx: 2.5,
     });
+    if (!est || est.inlierCount < 2) return;
+    if (matches.length >= 4 && (est.inlierCount < 3 || est.inlierRatio < 0.35)) return;
 
-    let filtered = matches;
+    const filtered = matches.filter((_, i) => est.inlierMask[i]);
     let poseB = curr.pose;
 
-    if (est && est.inlierCount >= 2) {
-      filtered = matches.filter((_, i) => est.inlierMask[i]);
-      // tHat is in the current camera frame: t = R_curr^{-1} (c_prev - c_curr)
-      // ⇒ c_curr - c_prev = -R_curr * tHat  (flip to match IMU baseline sign)
-      const tWorldImu = vSub(curr.pose.position, prev.pose.position);
-      const tWorldFromEpipolar = vScale(qRotate(curr.pose.orientation, est.tHat), -1);
-      if (baseline > 1e-4 && vLen(tWorldFromEpipolar) > 1e-9) {
-        const dir =
-          vDot(tWorldFromEpipolar, tWorldImu) < 0
-            ? vScale(tWorldFromEpipolar, -1)
-            : tWorldFromEpipolar;
-        poseB = {
-          position: vAdd(prev.pose.position, vScale(vNorm(dir), baseline)),
-          orientation: curr.pose.orientation,
-        };
-      }
+    // tHat is in the current camera frame: t = R_curr^{-1} (c_prev - c_curr)
+    // ⇒ c_curr - c_prev = -R_curr * tHat  (flip to match IMU baseline sign)
+    const tWorldImu = vSub(curr.pose.position, prev.pose.position);
+    const tWorldFromEpipolar = vScale(qRotate(curr.pose.orientation, est.tHat), -1);
+    if (baseline > 1e-4 && vLen(tWorldFromEpipolar) > 1e-9) {
+      const dir =
+        vDot(tWorldFromEpipolar, tWorldImu) < 0
+          ? vScale(tWorldFromEpipolar, -1)
+          : tWorldFromEpipolar;
+      poseB = {
+        position: vAdd(prev.pose.position, vScale(vNorm(dir), baseline)),
+        orientation: curr.pose.orientation,
+      };
     }
 
     const points = triangulateMatches(prev.pose, poseB, filtered, this.intrinsics, {
@@ -403,6 +455,12 @@ export class SlamEngine {
       this.map.insert(p.position, p.color);
     }
   }
+}
+
+function medianFlowMag(flows: Array<{ dx: number; dy: number }>): number {
+  if (flows.length === 0) return 0;
+  const mags = flows.map((f) => Math.hypot(f.dx, f.dy)).sort((a, b) => a - b);
+  return mags[Math.floor(mags.length / 2)]!;
 }
 
 function quatAngleDeg(a: Quat, b: Quat): number {

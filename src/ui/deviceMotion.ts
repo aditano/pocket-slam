@@ -6,10 +6,16 @@ import { Vec3 } from '../slam/math';
  * Known issues this module addresses:
  * 1. `DeviceMotionEvent.interval` is in **seconds** on some iOS Safari builds
  *    (e.g. 0.016) vs **milliseconds** on Chrome/Android (16.6).
- * 2. `rotationRate` is always deg/s in browsers — convert to rad/s here.
- * 3. `accelerationIncludingGravity` is historically **negated on iOS** vs the
- *    W3C / Android convention (flat screen-up → z ≈ +9.8 on Android, −9.8 on iOS).
- * 4. `acceleration` is often `null` on iOS — do not invent zero vectors.
+ * 2. `rotationRate` is in deg/s in browsers (convert to rad/s), AND on iOS
+ *    Safari WebKit (`WebCoreMotionManager.mm` → `DeviceMotionClientIOS.mm`)
+ *    passes CoreMotion `(x, y, z)` directly into `(alpha, beta, gamma)`
+ *    instead of W3C `(z, x, y)` (`alpha=z, beta=x, gamma=y`).
+ * 3. Both `acceleration` and `accelerationIncludingGravity` are **negated on
+ *    iOS Safari** vs the W3C / Android convention because WebKit forwards
+ *    CoreMotion `userAcceleration * g` and `(userAcceleration + gravity) * g`
+ *    without inverting CoreMotion's `-specific_force/g` sign.
+ * 4. `acceleration` can be `null` on some iOS devices/builds — do not invent
+ *    zero vectors.
  * 5. Occasional NaN/Infinity from sensor glitches must not poison pose.
  */
 
@@ -75,9 +81,10 @@ function readVec3(
 }
 
 /**
- * Map DeviceMotion axes into the IMU sample the rest of the pipeline expects:
- * - gyro in rad/s with beta→x (pitch), gamma→y (roll), alpha→z (yaw)
- * - optional linear accel
+ * Map DeviceMotion axes into the hardware device-frame IMU sample expected by
+ * the rest of the pipeline (+X right, +Y top, +Z out of screen):
+ * - gyro in rad/s (iOS: alpha→x, beta→y, gamma→z; W3C: beta→x, gamma→y, alpha→z)
+ * - optional linear accel with iOS sign correction
  * - gravity-inclusive accel with iOS sign correction
  */
 export function normalizeDeviceMotionSample(
@@ -87,17 +94,25 @@ export function normalizeDeviceMotionSample(
   const rr = raw.rotationRate;
   let gyro: Vec3 | undefined;
   if (rr && rr.alpha != null && rr.beta != null && rr.gamma != null) {
-    const candidate = {
-      x: (rr.beta * Math.PI) / 180,
-      y: (rr.gamma * Math.PI) / 180,
-      z: (rr.alpha * Math.PI) / 180,
-    };
+    const deg2rad = Math.PI / 180;
+    const candidate = options.isIOS
+      ? {
+          x: rr.alpha * deg2rad,
+          y: rr.beta * deg2rad,
+          z: rr.gamma * deg2rad,
+        }
+      : {
+          x: rr.beta * deg2rad,
+          y: rr.gamma * deg2rad,
+          z: rr.alpha * deg2rad,
+        };
     gyro = scrubFiniteVec3(candidate) ?? undefined;
   }
 
-  const accel = readVec3(raw.acceleration, false);
-  // iOS Safari historically reports accelerationIncludingGravity with opposite
-  // sign vs Android / W3C (flat face-up z≈−9.8 on iOS, +9.8 elsewhere).
+  // On iOS Safari, WebKit forwards CoreMotion userAcceleration and
+  // (userAcceleration + gravity) scaled by +9.80665 without inverting
+  // CoreMotion's opposite sign convention, so BOTH fields are negated vs W3C.
+  const accel = readVec3(raw.acceleration, options.isIOS);
   const accelIncludingGravity = readVec3(
     raw.accelerationIncludingGravity,
     options.isIOS,
