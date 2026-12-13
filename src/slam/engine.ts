@@ -22,6 +22,8 @@ export interface EngineTelemetry {
   keyframes: number;
   fps: number;
   features: number;
+  /** Recent IMU sample rate (Hz), 0 when unknown. */
+  imuHz: number;
   paused: boolean;
   mode: 'live' | 'demo';
 }
@@ -57,19 +59,26 @@ export class SlamEngine {
   private readonly visionPeriodMs: number;
   private readonly kfTrans: number;
   private readonly kfRotDeg: number;
+  private imuTimestamps: number[] = [];
   private colorSampler: ((u: number, v: number) => { r: number; g: number; b: number }) | null =
     null;
 
   constructor(options: SlamEngineOptions = {}) {
     const vw = options.visionWidth ?? 160;
     const vh = options.visionHeight ?? 120;
-    this.imu = new ImuFusion();
-    this.vision = new VisionTracker({ width: vw, height: vh });
+    this.imu = new ImuFusion({
+      // Slightly less aggressive ZUPT so gentle handheld indoor motion accumulates baseline
+      zuptSpeedThreshold: 0.06,
+      zuptAccelThreshold: 0.28,
+      visualBlend: 0.45,
+    });
+    this.vision = new VisionTracker({ width: vw, height: vh, searchRadius: 8 });
     this.map = new VoxelMap({ resolution: options.voxelResolution ?? 0.045 });
     this.intrinsics = estimateIntrinsics(vw, vh, 60);
     this.visionPeriodMs = 1000 / (options.visionHz ?? 18);
-    this.kfTrans = options.keyframeTranslation ?? 0.12;
-    this.kfRotDeg = options.keyframeRotationDeg ?? 12;
+    // Handheld indoor: shorter translation baseline so second KF arrives quickly
+    this.kfTrans = options.keyframeTranslation ?? 0.05;
+    this.kfRotDeg = options.keyframeRotationDeg ?? 8;
     this.lastPose = this.imu.getPose();
   }
 
@@ -100,6 +109,7 @@ export class SlamEngine {
     this.nextKfId = 1;
     this.lastVisionMs = 0;
     this.frameTimes = [];
+    this.imuTimestamps = [];
     this.lastPose = this.imu.getPose();
   }
 
@@ -136,11 +146,13 @@ export class SlamEngine {
   getTelemetry(): EngineTelemetry {
     const now = performance.now();
     this.frameTimes = this.frameTimes.filter((t) => now - t < 1000);
+    this.imuTimestamps = this.imuTimestamps.filter((t) => now - t < 1000);
     return {
       points: this.map.size,
       keyframes: this.keyframes.length,
       fps: this.frameTimes.length,
       features: this.vision.getFeatures().length,
+      imuHz: this.imuTimestamps.length,
       paused: this.paused,
       mode: this.mode,
     };
@@ -178,7 +190,9 @@ export class SlamEngine {
     if (this.trajectory.length > 5000) {
       this.trajectory.splice(0, this.trajectory.length - 4000);
     }
-    this.frameTimes.push(performance.now());
+    const now = performance.now();
+    this.frameTimes.push(now);
+    this.imuTimestamps.push(now);
     return pose;
   }
 
@@ -261,11 +275,12 @@ export class SlamEngine {
     }
     if (matches.length === 0) return;
 
+    // Slightly looser filters for noisy handheld VIO on phones / foldables
     const points = triangulateMatches(prev.pose, curr.pose, matches, this.intrinsics, {
-      minParallaxDeg: 1.2,
-      maxDepth: 10,
-      minDepth: 0.2,
-      maxReprojErrorPx: 5,
+      minParallaxDeg: 0.8,
+      maxDepth: 12,
+      minDepth: 0.15,
+      maxReprojErrorPx: 7,
     });
 
     for (const p of points) {

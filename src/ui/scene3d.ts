@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { SlamEngine } from '../slam/engine';
 import { Quat, Vec3 } from '../slam/math';
+import {
+  DYNAMIC_MAP_FRUSTUM_CULLED,
+  syncPointCloudBuffers,
+  syncTrajectoryBuffers,
+} from './pointCloudSync';
 
 export type CameraMode = 'follow' | 'orbit';
 
@@ -71,14 +76,19 @@ export class Scene3D {
     geo.setAttribute('color', this.colorsAttr);
     geo.setDrawRange(0, 0);
 
+    // Retina iPhones clamp tiny gl_PointSize — use a larger world size.
+    const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
     const mat = new THREE.PointsMaterial({
-      size: 0.035,
+      size: 0.055 * Math.max(1, dpr * 0.65),
       vertexColors: true,
       sizeAttenuation: true,
       transparent: true,
-      opacity: 0.92,
+      opacity: 0.95,
     });
     this.points = new THREE.Points(geo, mat);
+    // Dynamic buffers start with an empty bounding sphere at the origin; keep
+    // points/lines visible until we recompute bounds after each sync.
+    this.points.frustumCulled = DYNAMIC_MAP_FRUSTUM_CULLED;
     this.scene.add(this.points);
 
     // Trajectory ribbon
@@ -90,6 +100,7 @@ export class Scene3D {
       tGeo,
       new THREE.LineBasicMaterial({ color: 0x3dd6c6, transparent: true, opacity: 0.85 }),
     );
+    this.trajectoryLine.frustumCulled = DYNAMIC_MAP_FRUSTUM_CULLED;
     this.scene.add(this.trajectoryLine);
 
     // Camera frustum wireframe
@@ -123,30 +134,36 @@ export class Scene3D {
 
   syncFromEngine(engine: SlamEngine): void {
     const attrs = engine.map.toBufferAttributes();
-    const count = Math.min(attrs.count, this.capacity);
-    for (let i = 0; i < count * 3; i++) {
-      this.positionsAttr.array[i] = attrs.positions[i]!;
-      this.colorsAttr.array[i] = attrs.colors[i]!;
-    }
-    this.positionsAttr.needsUpdate = true;
-    this.colorsAttr.needsUpdate = true;
-    this.points.geometry.setDrawRange(0, count);
+    const count = syncPointCloudBuffers(
+      this.positionsAttr,
+      this.colorsAttr,
+      this.points.geometry,
+      attrs,
+      this.capacity,
+    );
 
     const traj = engine.getTrajectory();
-    const n = Math.min(traj.length, 5000);
-    for (let i = 0; i < n; i++) {
-      const p = traj[i]!;
-      this.trajectoryPositions[i * 3] = p.x;
-      this.trajectoryPositions[i * 3 + 1] = p.y;
-      this.trajectoryPositions[i * 3 + 2] = p.z;
-    }
     const tAttr = this.trajectoryLine.geometry.getAttribute('position') as THREE.BufferAttribute;
-    tAttr.needsUpdate = true;
-    this.trajectoryLine.geometry.setDrawRange(0, n);
+    syncTrajectoryBuffers(
+      this.trajectoryPositions,
+      tAttr,
+      this.trajectoryLine.geometry,
+      traj,
+      5000,
+    );
 
     const pose = engine.getPose();
     this.updateFrustum(pose.position, pose.orientation);
     this.updateCamera(pose.position, pose.orientation);
+
+    // Auto-frame orbit target toward newly mapped content so points are visible
+    // immediately after the first triangulations (not stuck looking at origin).
+    if (count > 0 && this.mode === 'orbit') {
+      const sphere = this.points.geometry.boundingSphere;
+      if (sphere && Number.isFinite(sphere.center.x)) {
+        this.orbitTarget.lerp(sphere.center, 0.08);
+      }
+    }
   }
 
   render(): void {

@@ -30,9 +30,12 @@ npm run dev
 ```bash
 npm test
 npm run build
+npm run test:e2e   # Playwright: Duo/cover viewports + mocked live camera/IMU
 ```
 
 Open the dev URL on a phone (same LAN) for live scanning, or use **Demo Room Walk** on desktop.
+
+On foldables (e.g. iPhone Duo), camera uprightness is auto-corrected from `screen.orientation` + video dimensions; use the HUD **Rot** control if Safari still reports a quirky angle.
 
 ## Project layout
 

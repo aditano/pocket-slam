@@ -6,6 +6,8 @@ export interface HudActions {
   onToggleFollow: () => void;
   onReset: () => void;
   onExport: () => void;
+  /** Optional escape hatch for foldable Safari camera orientation quirks. */
+  onRotateCamera?: () => void;
 }
 
 /**
@@ -17,6 +19,7 @@ export class Hud {
   private readonly sensorsEl: HTMLElement;
   private readonly pauseBtn: HTMLButtonElement;
   private readonly followBtn: HTMLButtonElement;
+  private readonly rotateBtn: HTMLButtonElement | null;
 
   constructor(parent: HTMLElement, actions: HudActions) {
     this.root = document.createElement('div');
@@ -41,15 +44,36 @@ export class Hud {
       button('Export PLY', () => actions.onExport()),
     );
 
+    if (actions.onRotateCamera) {
+      this.rotateBtn = button('Rot auto', () => actions.onRotateCamera?.());
+      this.rotateBtn.title = 'Cycle camera rotation (auto → 0° → 90° → 180° → 270°)';
+      this.rotateBtn.classList.add('hud-btn-rotate');
+      controls.append(this.rotateBtn);
+    } else {
+      this.rotateBtn = null;
+    }
+
     this.root.append(this.telemetryEl, this.sensorsEl, controls);
     parent.appendChild(this.root);
   }
 
   updateTelemetry(t: EngineTelemetry, followMode: boolean): void {
-    this.telemetryEl.textContent = `${t.points} pts · ${t.keyframes} kf · ${t.fps} fps · ${t.features} feat · ${t.mode}`;
+    const imu = typeof t.imuHz === 'number' ? ` · ${t.imuHz} imu` : '';
+    this.telemetryEl.textContent = `${t.points} pts · ${t.keyframes} kf · ${t.fps} fps · ${t.features} feat${imu} · ${t.mode}`;
     this.pauseBtn.textContent = t.paused ? 'Resume' : 'Pause';
     this.followBtn.textContent = followMode ? 'Follow' : 'Orbit';
     this.followBtn.classList.toggle('active', followMode);
+  }
+
+  updateRotateLabel(mode: 'auto' | 'manual', steps: number | null): void {
+    if (!this.rotateBtn) return;
+    if (mode === 'auto' || steps == null) {
+      this.rotateBtn.textContent = 'Rot auto';
+      this.rotateBtn.classList.remove('active');
+    } else {
+      this.rotateBtn.textContent = `Rot ${steps * 90}°`;
+      this.rotateBtn.classList.add('active');
+    }
   }
 
   updateSensors(status: SensorStatus): void {

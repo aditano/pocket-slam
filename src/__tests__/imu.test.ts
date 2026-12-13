@@ -79,4 +79,49 @@ describe('ZUPT translation damping', () => {
     }
     expect(Math.abs(out)).toBeLessThan(0.2);
   });
+
+  it('ignores non-finite gyro / accel so pose stays finite', () => {
+    const imu = new ImuFusion();
+    imu.update({
+      timestampMs: 0,
+      orientation: { alpha: 0, beta: 0, gamma: 0 },
+    });
+    imu.update({
+      timestampMs: 16,
+      gyro: { x: NaN, y: 0, z: 0 },
+      accel: { x: 0, y: Infinity, z: 0 },
+      accelIncludingGravity: { x: 0, y: 9.81, z: 0 },
+    });
+    const pose = imu.getPose();
+    expect(Number.isFinite(pose.orientation.w)).toBe(true);
+    expect(Number.isFinite(pose.position.x)).toBe(true);
+    expect(Number.isFinite(pose.velocity.y)).toBe(true);
+  });
+
+  it('builds translation from gravity-removed accelIncludingGravity when accel is null', () => {
+    const imu = new ImuFusion({
+      highPassAlpha: 0.999,
+      // Disable ZUPT for this unit — we only care that the null-accel path integrates
+      zuptSpeedThreshold: 0,
+      zuptAccelThreshold: 0,
+      visualBlend: 0,
+    });
+    imu.update({
+      timestampMs: 0,
+      orientation: { alpha: 0, beta: 0, gamma: 0 },
+      accelIncludingGravity: { x: 0, y: 9.81, z: 0 },
+    });
+    // Oscillating forward accel so high-pass does not fully reject the signal
+    for (let i = 0; i < 30; i++) {
+      const pulse = i % 2 === 0 ? 3.0 : 0.5;
+      imu.update({
+        timestampMs: 16 * (i + 1),
+        orientation: { alpha: 0, beta: 0, gamma: 0 },
+        accelIncludingGravity: { x: pulse, y: 9.81, z: 0 },
+      });
+    }
+    const pose = imu.getPose();
+    expect(Number.isFinite(pose.position.x)).toBe(true);
+    expect(Math.abs(pose.position.x) + Math.abs(pose.velocity.x)).toBeGreaterThan(0.01);
+  });
 });
