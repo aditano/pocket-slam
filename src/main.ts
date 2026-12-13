@@ -13,6 +13,11 @@ import {
   requestAllPermissions,
 } from './ui/sensors';
 import { StartScreen } from './ui/startScreen';
+import {
+  bindViewportResize,
+  isCompactCoverDisplay,
+  readStageSize,
+} from './ui/viewport';
 
 const app = document.querySelector<HTMLDivElement>('#app');
 if (!app) throw new Error('#app missing');
@@ -82,12 +87,20 @@ const startScreen = new StartScreen(app, async ({ mode }) => {
     hud.updateSensors(sensorStatus);
 
     if (!result.stream) {
-      throw new Error('Camera permission denied — try Demo Room Walk instead.');
+      throw new Error(result.message ?? 'Camera permission denied — try Demo Room Walk instead.');
+    }
+    if (!result.sensorsAllowed) {
+      // Release camera — motion is required for live VIO; keep start screen for retry.
+      for (const track of result.stream.getTracks()) track.stop();
+      throw new Error(
+        result.message ??
+          'Motion & Orientation Access is required. Allow it in Safari settings, then retry.',
+      );
     }
     await pip.attachStream(result.stream);
     pip.setDemoMode(false);
     engine.setMode('live');
-    wireLiveSensors();
+    wireLiveSensors(true);
     wireColorSamplerFromVideo();
   } else {
     sensorStatus = { camera: 'unavailable', gyro: 'ok', accel: 'ok' };
@@ -104,43 +117,52 @@ const startScreen = new StartScreen(app, async ({ mode }) => {
   running = true;
 });
 
-function wireLiveSensors(): void {
+function wireLiveSensors(allowed: boolean): void {
   disposeSensors?.();
-  disposeSensors = attachSensorListeners({
-    onMotion: (e) => {
-      const rr = e.rotationRate;
-      const accel = e.acceleration;
-      const ag = e.accelerationIncludingGravity;
-      latestMotion = {
-        gyro:
-          rr && rr.alpha != null && rr.beta != null && rr.gamma != null
-            ? {
-                // DeviceMotion rotationRate is deg/s in many browsers
-                x: ((rr.beta ?? 0) * Math.PI) / 180,
-                y: ((rr.gamma ?? 0) * Math.PI) / 180,
-                z: ((rr.alpha ?? 0) * Math.PI) / 180,
-              }
-            : undefined,
-        accel:
-          accel && accel.x != null
-            ? { x: accel.x ?? 0, y: accel.y ?? 0, z: accel.z ?? 0 }
-            : undefined,
-        accelIncludingGravity:
-          ag && ag.x != null ? { x: ag.x ?? 0, y: ag.y ?? 0, z: ag.z ?? 0 } : undefined,
-      };
-      if (latestMotion.gyro || latestMotion.accel || latestMotion.accelIncludingGravity) {
-        if (sensorStatus.gyro === 'pending' && latestMotion.gyro) sensorStatus.gyro = 'ok';
-        if (sensorStatus.accel === 'pending' && (latestMotion.accel || latestMotion.accelIncludingGravity)) {
-          sensorStatus.accel = 'ok';
+  // Only attach after permission granted (or non-iOS where requestPermission is absent).
+  disposeSensors = attachSensorListeners(
+    {
+      onMotion: (e) => {
+        const rr = e.rotationRate;
+        const accel = e.acceleration;
+        const ag = e.accelerationIncludingGravity;
+        latestMotion = {
+          gyro:
+            rr && rr.alpha != null && rr.beta != null && rr.gamma != null
+              ? {
+                  // DeviceMotion rotationRate is deg/s; map iOS body axes → local IMU frame.
+                  // beta→x (pitch rate), gamma→y (roll rate), alpha→z (yaw rate).
+                  x: ((rr.beta ?? 0) * Math.PI) / 180,
+                  y: ((rr.gamma ?? 0) * Math.PI) / 180,
+                  z: ((rr.alpha ?? 0) * Math.PI) / 180,
+                }
+              : undefined,
+          accel:
+            accel && accel.x != null
+              ? { x: accel.x ?? 0, y: accel.y ?? 0, z: accel.z ?? 0 }
+              : undefined,
+          accelIncludingGravity:
+            ag && ag.x != null ? { x: ag.x ?? 0, y: ag.y ?? 0, z: ag.z ?? 0 } : undefined,
+        };
+        if (latestMotion.gyro || latestMotion.accel || latestMotion.accelIncludingGravity) {
+          if (sensorStatus.gyro === 'pending' && latestMotion.gyro) sensorStatus.gyro = 'ok';
+          if (
+            sensorStatus.accel === 'pending' &&
+            (latestMotion.accel || latestMotion.accelIncludingGravity)
+          ) {
+            sensorStatus.accel = 'ok';
+          }
         }
-      }
+      },
+      onOrientation: (e) => {
+        if (e.alpha == null || e.beta == null || e.gamma == null) return;
+        // DeviceOrientation alpha/beta/gamma (degrees) → VIO via ImuFusion / orientationToQuat.
+        latestOrientation = { alpha: e.alpha, beta: e.beta, gamma: e.gamma };
+        if (sensorStatus.gyro === 'pending') sensorStatus.gyro = 'ok';
+      },
     },
-    onOrientation: (e) => {
-      if (e.alpha == null || e.beta == null || e.gamma == null) return;
-      latestOrientation = { alpha: e.alpha, beta: e.beta, gamma: e.gamma };
-      if (sensorStatus.gyro === 'pending') sensorStatus.gyro = 'ok';
-    },
-  });
+    { allowed },
+  );
 }
 
 function wireColorSamplerFromVideo(): void {
@@ -205,8 +227,19 @@ function tick(now: number): void {
   hud.updateSensors(sensorStatus);
 }
 
-window.addEventListener('resize', () => {
-  scene.onResize(stage.clientWidth, stage.clientHeight);
+function applyViewportLayout(): void {
+  const size = readStageSize(stage, window.visualViewport);
+  scene.onResize(size.width, size.height);
+  document.querySelector('#app')?.classList.toggle(
+    'cover-compact',
+    isCompactCoverDisplay(size.width, size.height),
+  );
+}
+
+bindViewportResize({
+  onResize: () => applyViewportLayout(),
+  getSize: () => readStageSize(stage, window.visualViewport),
+  syncCssVar: true,
 });
 
 requestAnimationFrame(tick);
