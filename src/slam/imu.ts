@@ -5,9 +5,9 @@ import {
   integrateGyro,
   qConj,
   qMul,
-  qNlerp,
   qNorm,
   qRotate,
+  qYaw,
   quat,
   screenRotationQuat,
   vAdd,
@@ -17,6 +17,7 @@ import {
   vScale,
   vSub,
   vec3,
+  yawAboutWorldY,
 } from './math';
 
 export interface ImuSample {
@@ -51,7 +52,7 @@ export interface VisualMotionHint {
 }
 
 export interface ImuFusionOptions {
-  /** High-pass alpha for moving-state bias tracking (closer to 1 = slower bias tracking). */
+  /** Kept for existing callers. Bias is updated only while the IMU is still. */
   highPassAlpha?: number;
   /** Speed (m/s) below which stationary ZUPT snaps velocity strictly to zero. */
   zuptSpeedThreshold?: number;
@@ -65,13 +66,13 @@ export interface ImuFusionOptions {
   zuptDamping?: number;
   /** Linear accel noise deadband (m/s²) suppressed to zero. */
   accelDeadband?: number;
-  /** Continuous exponential velocity decay rate (1/s) while moving to prevent coasting. */
+  /** Kept for existing callers. Velocity is not decayed on frames that are not still. */
   velocityDecay?: number;
   /** Maximum plausible handheld translation speed (m/s). */
   maxSpeed?: number;
   /** Blend weight for optical-flow translation correction [0,1]. */
   visualBlend?: number;
-  /** Complementary filter weight for orientation from DeviceOrientation. */
+  /** Kept for existing callers. Compass yaw is locked once and is not blended per sample. */
   orientationBlend?: number;
   /** Gravity magnitude (m/s²). */
   gravity?: number;
@@ -94,10 +95,25 @@ const DEFAULTS: Required<ImuFusionOptions> = {
 
 const MAX_LINEAR_ACCEL_MPS2 = 15;
 const STATIC_CONSTANT_FRAMES_REQUIRED = 10;
+/** Integrate long samples in pieces no larger than this (seconds). */
+const INTEGRATION_SUBSTEP_S = 0.02;
+/**
+ * A hitch longer than this is a pause, not a motion sample. Shorter gaps
+ * (including 10 Hz / 100 ms) are integrated in full instead of clamped to 50 ms.
+ */
+const MAX_INTEGRATION_GAP_S = 1;
+/** Sensor-quiet cruise may coast this long before ZUPT may erase speed. */
+const ZUPT_SUSTAINED_STILL_S = 0.5;
+const GYRO_BIAS_TAU_S = 2.5;
+const GYRO_BIAS_CAP_RAD_S = 0.15;
 
 /**
  * Fuses gyroscope, accelerometer, DeviceOrientation, and visual motion hints
  * into a 3D camera quaternion pose plus drift-controlled translation estimate.
+ *
+ * Attitude: the first real DeviceOrientation snaps the pose and locks yaw.
+ * After that, yaw comes from debiased gyro only — compass alpha is not blended
+ * back into the world frame. Gyro before that snap is not a valid attitude.
  *
  * Frame separation:
  * - `deviceOrientation` maps hardware IMU axes (+X right, +Y top, +Z out of screen)
@@ -117,8 +133,11 @@ export class ImuFusion {
   private linearEma: Vec3 = vec3();
   private hasBiasInit = false;
   private lastTs: number | null = null;
-  private hasOrientationSeed = false;
+  private roomFrameLocked = false;
+  private gyroBias: Vec3 = vec3();
+  private skipGyroOnce = false;
   private stationaryFrames = 0;
+  private stationaryTime = 0;
   private staticConstantFrames = 0;
   private lastStationary = false;
 
@@ -135,8 +154,11 @@ export class ImuFusion {
     this.linearEma = vec3();
     this.hasBiasInit = false;
     this.lastTs = null;
-    this.hasOrientationSeed = Boolean(pose?.orientation);
+    this.roomFrameLocked = Boolean(pose?.orientation);
+    this.gyroBias = vec3();
+    this.skipGyroOnce = false;
     this.stationaryFrames = 0;
+    this.stationaryTime = 0;
     this.staticConstantFrames = 0;
     this.lastStationary = false;
   }
@@ -149,10 +171,15 @@ export class ImuFusion {
         this.screenAngleDeg === 0
           ? qCam
           : qNorm(qMul(qCam, qConj(screenRotationQuat(this.screenAngleDeg))));
-      this.hasOrientationSeed = true;
+      this.roomFrameLocked = true;
     }
     if (pose.position) this.position = { ...pose.position };
     if (pose.velocity) this.velocity = { ...pose.velocity };
+  }
+
+  /** True after the first DeviceOrientation (or an explicit pose) has locked yaw. */
+  isRoomFrameLocked(): boolean {
+    return this.roomFrameLocked;
   }
 
   getPose(): ImuPose {
@@ -183,14 +210,43 @@ export class ImuFusion {
    * a `VisualMotionHint` carrying delta, elapsed vision `dtSec`, and `stationary`.
    */
   update(sample: ImuSample, visualHint?: Vec3 | VisualMotionHint): ImuPose {
-    const dt =
-      this.lastTs == null ? 0 : Math.min(0.05, Math.max(0, (sample.timestampMs - this.lastTs) / 1000));
-    this.lastTs = sample.timestampMs;
+    // A NaN timestamp used to poison lastTs and zero the live pose forever.
+    if (!Number.isFinite(sample.timestampMs)) return this.getPose();
 
-    this.updateOrientation(sample, dt);
-    this.updateTranslation(sample, dt, parseVisualHint(visualHint));
+    const dt = this.consumeDt(sample.timestampMs);
+    const visual = parseVisualHint(visualHint);
+    if (dt <= INTEGRATION_SUBSTEP_S) {
+      this.integrateSample(sample, dt, visual, true);
+    } else {
+      const total = Math.min(dt, MAX_INTEGRATION_GAP_S);
+      const steps = Math.max(1, Math.ceil(total / INTEGRATION_SUBSTEP_S));
+      const h = total / steps;
+      for (let i = 0; i < steps; i++) {
+        this.integrateSample(sample, h, visual, i === steps - 1);
+      }
+    }
 
     return this.getPose();
+  }
+
+  /** Wall-clock gap since the previous finite sample. Non-positive gaps integrate nothing. */
+  private consumeDt(timestampMs: number): number {
+    const dt =
+      this.lastTs == null ? 0 : Math.max(0, (timestampMs - this.lastTs) / 1000);
+    this.lastTs = timestampMs;
+    if (!Number.isFinite(dt)) return 0;
+    return dt;
+  }
+
+  private integrateSample(
+    sample: ImuSample,
+    dt: number,
+    visual: ParsedVisualHint,
+    applyVisualDelta: boolean,
+  ): void {
+    this.updateOrientation(sample, dt);
+    const stepVisual = applyVisualDelta ? visual : { ...visual, delta: undefined };
+    this.updateTranslation(sample, dt, stepVisual);
   }
 
   private updateOrientation(sample: ImuSample, dt: number): void {
@@ -200,55 +256,66 @@ export class ImuFusion {
 
     const hasOrient = Boolean(sample.orientation && isFiniteOrientation(sample.orientation));
     const gyro = finiteVec3OrNull(sample.gyro);
-
-    if (hasOrient && !this.hasOrientationSeed) {
-      this.deviceOrientation = deviceOrientationToQuat(
-        sample.orientation!.alpha,
-        sample.orientation!.beta,
-        sample.orientation!.gamma,
-      );
-      this.hasOrientationSeed = true;
-    } else {
-      // Predict step: integrate device-frame gyro before blending toward absolute attitude
-      if (gyro && dt > 0) {
-        this.deviceOrientation = integrateGyro(this.deviceOrientation, gyro, dt);
-        this.hasOrientationSeed = true;
-      }
-
-      // Correction step: shortest-path nlerp toward DeviceOrientation (OS AHRS)
-      if (hasOrient) {
-        const fromDevice = deviceOrientationToQuat(
-          sample.orientation!.alpha,
-          sample.orientation!.beta,
-          sample.orientation!.gamma,
-        );
-        this.deviceOrientation = qNlerp(
-          this.deviceOrientation,
-          fromDevice,
-          this.opts.orientationBlend,
-        );
-      }
-    }
-
-    // Gravity tilt alignment when DeviceOrientation is absent and |ag| ≈ g (quasi-static)
     const ag = finiteVec3OrNull(sample.accelIncludingGravity);
-    if (!hasOrient && ag && dt > 0) {
-      const agMag = vLen(ag);
-      const g = this.opts.gravity;
-      if (agMag > 1e-3 && Math.abs(agMag - g) < 1.2) {
-        const gDevice = vScale(ag, 1 / agMag);
-        const gWorldEst = qRotate(this.deviceOrientation, gDevice);
-        const target = vec3(0, 1, 0);
-        const errWorld = vCross(gWorldEst, target);
-        const errMag = vLen(errWorld);
-        if (errMag > 1e-5) {
-          // integrateGyro expects body/device-frame angular correction
-          const errDevice = qRotate(qConj(this.deviceOrientation), errWorld);
-          const corr = vScale(vNorm(errDevice), Math.min(0.15, errMag * 0.8) * dt);
-          this.deviceOrientation = integrateGyro(this.deviceOrientation, corr, 1);
-        }
+
+    if (!this.roomFrameLocked) {
+      if (hasOrient) {
+        // Identity-plus-gyro is ~90° off a flat phone. Snap the first real
+        // orientation, then drop compass yaw so the room axes stay put.
+        this.lockRoomFrame(sample.orientation!.alpha, sample.orientation!.beta, sample.orientation!.gamma);
+        this.skipGyroOnce = true;
+      } else if (ag && dt > 0) {
+        this.correctTiltFromSpecificForce(ag, dt);
+        return;
+      } else {
+        return;
       }
     }
+
+    // After the lock, do not nlerp yaw toward compass alpha. Integrate gyro only.
+    if (!this.skipGyroOnce && gyro && dt > 0) {
+      const debiased = vSub(gyro, this.gyroBias);
+      this.deviceOrientation = integrateGyro(this.deviceOrientation, debiased, dt);
+    }
+    this.skipGyroOnce = false;
+
+    // Tilt-only assist when the OS attitude is absent (accel-only startup).
+    if (!hasOrient && ag && dt > 0) {
+      this.correctTiltFromSpecificForce(ag, dt);
+    }
+  }
+
+  /** Snap to DeviceOrientation once, remove world yaw, and drop any pre-lock bias. */
+  private lockRoomFrame(alpha: number, beta: number, gamma: number): void {
+    const q = deviceOrientationToQuat(alpha, beta, gamma);
+    // yawAboutWorldY(qY(θ)) is −θ, so left-multiplying by qYaw(that) cancels it.
+    const align = qYaw(yawAboutWorldY(q));
+    this.deviceOrientation = qNorm(qMul(align, q));
+    this.roomFrameLocked = true;
+    this.accelBias = vec3();
+    this.linearEma = vec3();
+    this.hasBiasInit = false;
+    this.gyroBias = vec3();
+    this.velocity = vec3();
+    this.position = vec3();
+    this.stationaryFrames = 0;
+    this.stationaryTime = 0;
+    this.staticConstantFrames = 0;
+  }
+
+  /** Pull estimated up toward world +Y. The cross product is horizontal, so yaw is unchanged. */
+  private correctTiltFromSpecificForce(ag: Vec3, dt: number): void {
+    const agMag = vLen(ag);
+    const g = this.opts.gravity;
+    if (!(agMag > 1e-3 && Math.abs(agMag - g) < 1.2)) return;
+    const gDevice = vScale(ag, 1 / agMag);
+    const gWorldEst = qRotate(this.deviceOrientation, gDevice);
+    const errWorld = vCross(gWorldEst, vec3(0, 1, 0));
+    const errMag = vLen(errWorld);
+    if (errMag <= 1e-5) return;
+    const errDevice = qRotate(qConj(this.deviceOrientation), errWorld);
+    const corr = vScale(vNorm(errDevice), Math.min(0.15, errMag * 0.8) * dt);
+    this.deviceOrientation = integrateGyro(this.deviceOrientation, corr, 1);
   }
 
   private updateTranslation(sample: ImuSample, dt: number, visual: ParsedVisualHint): void {
@@ -259,6 +326,13 @@ export class ImuFusion {
       const gWorld = vec3(0, this.opts.gravity, 0);
       const gInDevice = qRotate(qConj(this.deviceOrientation), gWorld);
       rawLinear = vSub(ag, gInDevice);
+    }
+
+    // Gyro-before-orientation leaves an identity attitude ~90° off. Do not seed
+    // a bias or integrate until the first real orientation has locked the room.
+    if (!this.roomFrameLocked) {
+      this.lastStationary = false;
+      return;
     }
 
     // Seed bias & EMA on the first linear sample (even at dt === 0) so static
@@ -316,17 +390,19 @@ export class ImuFusion {
     const isStationary = visual.stationary || imuStill;
     this.lastStationary = isStationary;
 
-    // Online bias tracking: fast convergence when IMU is physically still,
-    // gentle leak while moving so real 0.5–1.5s acceleration pulses aren't attenuated.
+    // Bias tracks only while the sensors are still. A moving-state high-pass
+    // (highPassAlpha ~0.985) copies a step into accelBias and plays it backward.
     if (imuStill) {
       const betaStill = 1 - Math.exp(-dt / 0.25);
       this.accelBias = vAdd(vScale(this.accelBias, 1 - betaStill), vScale(rawLinear, betaStill));
-    } else {
-      const moveAlpha = visual.moving
-        ? Math.max(this.opts.highPassAlpha, 0.995)
-        : this.opts.highPassAlpha;
-      const betaMove = Math.max(0, 1 - Math.pow(moveAlpha, dt * 60));
-      this.accelBias = vAdd(vScale(this.accelBias, 1 - betaMove), vScale(rawLinear, betaMove));
+      if (gyro) {
+        const betaGyro = 1 - Math.exp(-dt / GYRO_BIAS_TAU_S);
+        this.gyroBias = vAdd(vScale(this.gyroBias, 1 - betaGyro), vScale(gyro, betaGyro));
+        const biasMag = vLen(this.gyroBias);
+        if (biasMag > GYRO_BIAS_CAP_RAD_S) {
+          this.gyroBias = vScale(this.gyroBias, GYRO_BIAS_CAP_RAD_S / biasMag);
+        }
+      }
     }
 
     const unbiased = vSub(rawLinear, this.accelBias);
@@ -353,25 +429,30 @@ export class ImuFusion {
     zuptEnabled: boolean,
     visual: ParsedVisualHint,
   ): void {
-    if (isStationary) {
+    if (isStationary && (zuptEnabled || visual.stationary)) {
       this.stationaryFrames += 1;
-      const damp = Math.pow(this.opts.zuptDamping, Math.min(this.stationaryFrames, 8));
-      this.velocity = vScale(this.velocity, damp);
-      if (this.stationaryFrames >= 3) {
-        this.velocity = vScale(this.velocity, 0.4);
-      }
-      if (
-        this.stationaryFrames >= 4 &&
-        vLen(this.velocity) < Math.max(this.opts.zuptSpeedThreshold, 0.05)
-      ) {
-        this.velocity = vec3();
+      this.stationaryTime += dt;
+      const speed = vLen(this.velocity);
+      const thresh = Math.max(this.opts.zuptSpeedThreshold, 0.05);
+      // A constant-speed walk is sensor-quiet. Do not erase that cruise in the
+      // first still frames. Damp when speed is already small, vision says the
+      // phone is still, or the quiet interval has lasted ~0.5 s.
+      const dampCruise =
+        visual.stationary || speed <= thresh || this.stationaryTime >= ZUPT_SUSTAINED_STILL_S;
+      if (dampCruise) {
+        const damp = Math.pow(this.opts.zuptDamping, Math.min(this.stationaryFrames, 8));
+        this.velocity = vScale(this.velocity, damp);
+        if (this.stationaryFrames >= 3) {
+          this.velocity = vScale(this.velocity, 0.4);
+        }
+        if (this.stationaryFrames >= 4 && vLen(this.velocity) < thresh) {
+          this.velocity = vec3();
+        }
       }
     } else {
       this.stationaryFrames = 0;
-      if (zuptEnabled && this.opts.velocityDecay > 0) {
-        const decay = visual.moving ? this.opts.velocityDecay * 0.45 : this.opts.velocityDecay;
-        this.velocity = vScale(this.velocity, Math.exp(-decay * dt));
-      }
+      this.stationaryTime = 0;
+      // velocityDecay used to high-pass a real step and reverse it on the stop.
     }
 
     if (visual.delta) {

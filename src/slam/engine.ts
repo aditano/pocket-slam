@@ -11,6 +11,7 @@ import {
   CameraPose,
   ImagePoint,
   estimateIntrinsics,
+  intrinsicsFromUniformScale,
   triangulateMatches,
 } from './triangulator';
 import { TrackedFeature, VisionFrameResult, VisionTracker } from './vision';
@@ -57,7 +58,7 @@ export class SlamEngine {
   readonly imu: ImuFusion;
   readonly vision: VisionTracker;
   readonly map: VoxelMap;
-  readonly intrinsics: CameraIntrinsics;
+  intrinsics: CameraIntrinsics;
 
   private keyframes: Keyframe[] = [];
   private trajectory: TrajectoryPoint[] = [];
@@ -275,11 +276,31 @@ export class SlamEngine {
     this.applyVisionGeometry(result, timestampMs);
   }
 
+  /**
+   * Intrinsics for the oriented tracker image. `scale` is the single cover
+   * scale used to draw the sensor into `destWidth × destHeight`.
+   */
+  applyOrientedFrame(frame: {
+    srcW: number;
+    destW: number;
+    destH: number;
+    scale: number;
+  }): void {
+    if (!(frame.srcW > 0 && frame.scale > 0)) return;
+    this.intrinsics = intrinsicsFromUniformScale(
+      frame.srcW,
+      frame.destW,
+      frame.destH,
+      frame.scale,
+    );
+  }
+
   /** Force-insert synthetic map points (used by demo seeding). */
   seedPoints(
     points: Array<{ position: Vec3; color: { r: number; g: number; b: number } }>,
+    weight = 1,
   ): void {
-    this.map.insertMany(points);
+    this.map.insertMany(points, weight);
   }
 
   private applyVisionGeometry(result: VisionFrameResult, timestampMs: number): void {
@@ -294,13 +315,21 @@ export class SlamEngine {
       const derot = derotateOpticalFlow(result.flow, Rrel, this.intrinsics);
       const meanMag = Math.hypot(derot.meanTransFlow.dx, derot.meanTransFlow.dy);
       const medianMag = medianFlowMag(derot.transFlows);
+      // Walking toward a wall is mostly divergence: mean flow stays near 0.
+      const radial = medianRadialFlow(
+        result.flow,
+        derot.transFlows,
+        this.intrinsics.cx,
+        this.intrinsics.cy,
+      );
+      const diverging = Math.abs(radial) > 0.5;
 
-      if (result.flow.length >= 4 && medianMag < 0.45 && meanMag < 0.35) {
+      if (result.flow.length >= 4 && medianMag < 0.45 && meanMag < 0.35 && !diverging) {
         // Tracked features match pure rotation / stillness → lock IMU against drift
         this.lastVisualMotion = 'stationary';
         this.lastVisualMotionMs = timestampMs;
         this.pendingVisualDelta = null;
-      } else if (meanMag > 0.4 || medianMag > 0.65) {
+      } else if (meanMag > 0.4 || medianMag > 0.65 || diverging) {
         // Tracked features show genuine derotated translational parallax
         this.lastVisualMotion = 'moving';
         this.lastVisualMotionMs = timestampMs;
@@ -461,6 +490,29 @@ function medianFlowMag(flows: Array<{ dx: number; dy: number }>): number {
   if (flows.length === 0) return 0;
   const mags = flows.map((f) => Math.hypot(f.dx, f.dy)).sort((a, b) => a - b);
   return mags[Math.floor(mags.length / 2)]!;
+}
+
+/** Median flow along the ray from the principal point. Positive = expansion (camera forward). */
+function medianRadialFlow(
+  flow: Array<{ x1: number; y1: number }>,
+  trans: Array<{ dx: number; dy: number }>,
+  cx: number,
+  cy: number,
+): number {
+  const signed: number[] = [];
+  const n = Math.min(flow.length, trans.length);
+  for (let i = 0; i < n; i++) {
+    const f = flow[i]!;
+    const t = trans[i]!;
+    const rx = f.x1 - cx;
+    const ry = f.y1 - cy;
+    const r = Math.hypot(rx, ry);
+    if (r < 4) continue;
+    signed.push((t.dx * rx + t.dy * ry) / r);
+  }
+  if (signed.length < 4) return 0;
+  signed.sort((a, b) => a - b);
+  return signed[Math.floor(signed.length / 2)]!;
 }
 
 function quatAngleDeg(a: Quat, b: Quat): number {

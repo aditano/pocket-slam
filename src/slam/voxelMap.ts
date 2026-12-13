@@ -100,10 +100,11 @@ export class VoxelMap {
 
   insertMany(
     points: Array<{ position: Vec3; color: { r: number; g: number; b: number } }>,
+    weight = 1,
   ): number {
     let n = 0;
     for (const p of points) {
-      if (this.insert(p.position, p.color)) n += 1;
+      if (this.insert(p.position, p.color, weight)) n += 1;
     }
     return n;
   }
@@ -131,12 +132,14 @@ export class VoxelMap {
   }
 
   /**
-   * Prefer multi-observation points for rendering; fall back to all if sparse.
+   * Prefer multi-observation points for rendering when they are most of the map.
+   * A handful of accidental double-hits must not hide a single-hit cloud.
    */
   getRenderablePoints(minHits = 2, fallbackMin = 1): MapPoint[] {
-    const strong = this.getPoints({ minHits });
-    if (strong.length >= 8) return strong;
-    return this.getPoints({ minHits: fallbackMin });
+    const all = this.getPoints({ minHits: 0 });
+    const strong = minHits <= 0 ? all : all.filter((p) => p.hits >= minHits);
+    if (strong.length >= 8 && strong.length * 2 >= all.length) return strong;
+    return fallbackMin <= 0 ? all : all.filter((p) => p.hits >= fallbackMin);
   }
 
   /**

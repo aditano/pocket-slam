@@ -239,21 +239,22 @@ function wireColorSamplerFromVideo(): void {
 function captureVisionFromVideo(): Float32Array | null {
   const video = pip.getVideo();
   if (!processCtx || video.readyState < 2 || video.videoWidth <= 0) return null;
-  // Same upright rotation as the PiP preview — keeps features aligned with IMU axes.
-  drawVideoFrameOriented(
+  // Same upright rotation and uniform scale as the PiP overlay.
+  const oriented = drawVideoFrameOriented(
     processCtx,
     video,
     processCanvas.width,
     processCanvas.height,
     pip.getRotationQuarters(),
   );
+  engine.applyOrientedFrame(oriented);
   const rgba = processCtx.getImageData(0, 0, processCanvas.width, processCanvas.height).data;
   return VisionTracker.rgbaToGray(rgba, processCanvas.width, processCanvas.height);
 }
 
 function tick(now: number): void {
   requestAnimationFrame(tick);
-  const dt = Math.min(0.05, (now - lastFrameMs) / 1000);
+  const dt = Math.min(0.05, Math.max(0, (now - lastFrameMs) / 1000));
   lastFrameMs = now;
 
   if (!running) {

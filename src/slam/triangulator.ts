@@ -201,3 +201,22 @@ export function estimateIntrinsics(
   const fy = fx;
   return { fx, fy, cx: width / 2, cy: height / 2 };
 }
+
+/**
+ * Square-pixel intrinsics after a uniform cover scale of the sensor into the
+ * tracker buffer. `hfovDeg` is the sensor's horizontal field of view (across
+ * `srcWidth`), not the destination width — a 90° rotation makes dest-x the
+ * sensor's vertical axis, and a second scale would assign that FOV to the
+ * wrong axis.
+ */
+export function intrinsicsFromUniformScale(
+  srcWidth: number,
+  destWidth: number,
+  destHeight: number,
+  scale: number,
+  hfovDeg = 60,
+): CameraIntrinsics {
+  const fxSrc = srcWidth / (2 * Math.tan(((hfovDeg / 2) * Math.PI) / 180));
+  const f = fxSrc * scale;
+  return { fx: f, fy: f, cx: destWidth / 2, cy: destHeight / 2 };
+}
