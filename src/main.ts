@@ -56,11 +56,14 @@ let running = false;
 let lastFrameMs = performance.now();
 let lastVisionResult = null as ReturnType<VisionTracker['processGray']> | null;
 let latestOrientation: { alpha: number; beta: number; gamma: number } | null = null;
-let latestMotion: {
+let orientationDirty = false;
+const pendingMotionSamples: Array<{
+  timestampMs: number;
   gyro?: { x: number; y: number; z: number };
   accel?: { x: number; y: number; z: number };
   accelIncludingGravity?: { x: number; y: number; z: number };
-} | null = null;
+}> = [];
+const MAX_PENDING_MOTION = 16;
 
 const processCanvas = document.createElement('canvas');
 processCanvas.width = engine.vision.width;
@@ -69,12 +72,19 @@ const processCtx = processCanvas.getContext('2d', { willReadFrequently: true });
 
 const hud = new Hud(app, {
   onTogglePause: () => {
-    engine.setPaused(!engine.isPaused());
+    const nextPaused = !engine.isPaused();
+    engine.setPaused(nextPaused);
+    if (nextPaused) {
+      pendingMotionSamples.length = 0;
+      orientationDirty = false;
+    }
   },
   onToggleFollow: () => {
     scene.toggleMode();
   },
   onReset: () => {
+    pendingMotionSamples.length = 0;
+    orientationDirty = false;
     engine.reset();
     demo.reset();
     if (engine.getTelemetry().mode === 'demo') {
@@ -167,6 +177,7 @@ function wireLiveSensors(allowed: boolean): void {
   disposeSensors = attachSensorListeners(
     {
       onMotion: (e) => {
+        if (engine.isPaused()) return;
         const normalized = normalizeDeviceMotionSample(
           {
             rotationRate: e.rotationRate,
@@ -176,16 +187,21 @@ function wireLiveSensors(allowed: boolean): void {
           },
           { isIOS },
         );
-        latestMotion = {
+        const sample = {
+          timestampMs: performance.now(),
           gyro: normalized.gyro,
           accel: normalized.accel,
           accelIncludingGravity: normalized.accelIncludingGravity,
         };
-        if (latestMotion.gyro || latestMotion.accel || latestMotion.accelIncludingGravity) {
-          if (sensorStatus.gyro === 'pending' && latestMotion.gyro) sensorStatus.gyro = 'ok';
+        if (sample.gyro || sample.accel || sample.accelIncludingGravity) {
+          if (pendingMotionSamples.length >= MAX_PENDING_MOTION) {
+            pendingMotionSamples.shift();
+          }
+          pendingMotionSamples.push(sample);
+          if (sensorStatus.gyro === 'pending' && sample.gyro) sensorStatus.gyro = 'ok';
           if (
             sensorStatus.accel === 'pending' &&
-            (latestMotion.accel || latestMotion.accelIncludingGravity)
+            (sample.accel || sample.accelIncludingGravity)
           ) {
             sensorStatus.accel = 'ok';
           }
@@ -196,8 +212,9 @@ function wireLiveSensors(allowed: boolean): void {
         if (!Number.isFinite(e.alpha) || !Number.isFinite(e.beta) || !Number.isFinite(e.gamma)) {
           return;
         }
-        // DeviceOrientation alpha/beta/gamma (degrees) → VIO via ImuFusion / orientationToQuat.
+        // DeviceOrientation alpha/beta/gamma (degrees) → VIO via ImuFusion / deviceOrientationToQuat.
         latestOrientation = { alpha: e.alpha, beta: e.beta, gamma: e.gamma };
+        orientationDirty = true;
         if (sensorStatus.gyro === 'pending') sensorStatus.gyro = 'ok';
       },
     },
@@ -250,17 +267,30 @@ function tick(now: number): void {
       if (vision) lastVisionResult = vision;
     }
   } else if (!engine.isPaused()) {
-    // VO assist is published internally by stepVision after IMU-based derotation.
-    // Never feed raw meanFlow here — pure rotation creates large pixel motion
-    // that would fake a baseline and triangulate junk depths.
-    engine.stepImu({
-      timestampMs: now,
-      gyro: latestMotion?.gyro,
-      accel: latestMotion?.accel,
-      accelIncludingGravity: latestMotion?.accelIncludingGravity,
-      orientation: latestOrientation ?? undefined,
-      screenAngleDeg: getScreenAngleDeg(),
-    });
+    // Drain fresh DeviceMotion events so each sensor sample is integrated
+    // exactly once (never re-integrating stale accel/gyro on 120 Hz ProMotion).
+    const screenAngleDeg = getScreenAngleDeg();
+    if (pendingMotionSamples.length > 0) {
+      const batch = pendingMotionSamples.splice(0, pendingMotionSamples.length);
+      for (const sample of batch) {
+        engine.stepImu({
+          timestampMs: sample.timestampMs,
+          gyro: sample.gyro,
+          accel: sample.accel,
+          accelIncludingGravity: sample.accelIncludingGravity,
+          orientation: latestOrientation ?? undefined,
+          screenAngleDeg,
+        });
+      }
+      orientationDirty = false;
+    } else if (orientationDirty && latestOrientation) {
+      engine.stepImu({
+        timestampMs: now,
+        orientation: latestOrientation,
+        screenAngleDeg,
+      });
+      orientationDirty = false;
+    }
 
     const gray = captureVisionFromVideo();
     if (gray) {
