@@ -108,30 +108,59 @@ export class VoxelMap {
     return n;
   }
 
-  getPoints(): MapPoint[] {
-    return Array.from(this.voxels.values());
+  getPoints(options?: { minHits?: number }): MapPoint[] {
+    const minHits = options?.minHits ?? 0;
+    const all = Array.from(this.voxels.values());
+    if (minHits <= 0) return all;
+    return all.filter((p) => p.hits >= minHits);
+  }
+
+  /**
+   * Drop isolated floaters with fewer than `minHits` observations.
+   * Returns number of voxels removed.
+   */
+  pruneIsolated(minHits = 2): number {
+    let removed = 0;
+    for (const [key, p] of this.voxels) {
+      if (p.hits < minHits) {
+        this.voxels.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
+  /**
+   * Prefer multi-observation points for rendering; fall back to all if sparse.
+   */
+  getRenderablePoints(minHits = 2, fallbackMin = 1): MapPoint[] {
+    const strong = this.getPoints({ minHits });
+    if (strong.length >= 8) return strong;
+    return this.getPoints({ minHits: fallbackMin });
   }
 
   /**
    * Pack positions + colors into typed arrays for THREE.BufferGeometry.
    */
-  toBufferAttributes(): {
+  toBufferAttributes(options?: { minHits?: number; preferMultiObs?: boolean }): {
     positions: Float32Array;
     colors: Float32Array;
     count: number;
   } {
-    const count = this.voxels.size;
+    const points = options?.preferMultiObs
+      ? this.getRenderablePoints(options.minHits ?? 2)
+      : this.getPoints({ minHits: options?.minHits ?? 0 });
+    const count = points.length;
     const positions = new Float32Array(count * 3);
     const colors = new Float32Array(count * 3);
-    let i = 0;
-    for (const p of this.voxels.values()) {
+    for (let i = 0; i < count; i++) {
+      const p = points[i]!;
       positions[i * 3] = p.x;
       positions[i * 3 + 1] = p.y;
       positions[i * 3 + 2] = p.z;
       colors[i * 3] = p.r;
       colors[i * 3 + 1] = p.g;
       colors[i * 3 + 2] = p.b;
-      i += 1;
     }
     return { positions, colors, count };
   }

@@ -66,4 +66,16 @@ describe('Spatial voxel hash map', () => {
     expect(buf.positions[2]).toBe(3);
     expect(buf.colors[1]).toBeCloseTo(0.4);
   });
+
+  it('prunes isolated single-observation floaters', () => {
+    const map = new VoxelMap({ resolution: 0.05 });
+    map.insert({ x: 0, y: 0, z: 0 }, { r: 1, g: 0, b: 0 });
+    map.insert({ x: 1, y: 0, z: 0 }, { r: 0, g: 1, b: 0 });
+    map.insert({ x: 1.01, y: 0, z: 0 }, { r: 0, g: 0, b: 1 }); // merges with previous → 2 hits
+    expect(map.size).toBe(2);
+    const removed = map.pruneIsolated(2);
+    expect(removed).toBe(1);
+    expect(map.size).toBe(1);
+    expect(map.getPoints()[0]!.hits).toBeGreaterThanOrEqual(2);
+  });
 });

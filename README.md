@@ -8,10 +8,12 @@ Mobile-first real-time visual-inertial **3D room mapping** in the browser. Uses 
 
 - **Start Scanning** — single-tap permission flow for camera + iOS motion/orientation
 - **Demo Room Walk** — synthetic room + simulated walk feeding the same SLAM pipeline (great for desktop)
-- **IMU fusion** — gyro + accel + DeviceOrientation → smooth quaternion pose, ZUPT-damped translation
-- **Visual tracking** — grid-bucketed Harris corners + SAD optical flow on a 160×120 downscale
-- **Triangulation** — keyframe baselines, midpoint ray intersection, cheirality / parallax / depth filters
-- **Voxel map** — ~4.5 cm spatial hash, color averaging, up to 50k points
+- **IMU fusion** — gyro + accel + DeviceOrientation (YXZ + rear-camera extrinsic) → smooth quaternion pose, ZUPT-damped translation
+- **Visual tracking** — grid-bucketed Harris corners + bidirectional SAD optical flow on a 160×120 downscale
+- **Derotated VO** — IMU `R_rel` removes rotational optical flow before translation assist; pure rotation does not fake a baseline
+- **2-point RANSAC** — known-rotation translation direction + epipolar inliers before triangulation
+- **Triangulation** — spatial keyframes (≥~12 cm baseline), midpoint rays, ≥2° parallax, cheirality, 0.25–14 m depth, ≤2.5 px reprojection
+- **Voxel map** — ~4 cm spatial hash, RGB averaging, floater prune (`hits < 2`), up to 50k points
 - **HUD** — 3D point cloud + frustum + trajectory, live mini-map, camera PiP with feature overlays, PLY export
 
 ## Stack

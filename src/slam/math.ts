@@ -99,8 +99,27 @@ export function integrateGyro(q: Quat, gyro: Vec3, dt: number): Quat {
 }
 
 /**
- * Build world-from-device quaternion from DeviceOrientation alpha/beta/gamma (deg)
- * with screen orientation compensation. Uses Tait–Bryan ZXY convention.
+ * Fixed extrinsic: DeviceOrientation reports the *screen* frame (Z out of
+ * glass toward the user). Multiply on the right by qX(-90°) — same offset as
+ * Three.js DeviceOrientationControls — so the rear-camera optical axis (−Z)
+ * is horizontal when the phone is upright (beta ≈ 90°), not pointed at the
+ * ceiling.
+ */
+const CAMERA_FROM_DEVICE: Quat = {
+  x: -Math.SQRT1_2,
+  y: 0,
+  z: 0,
+  w: Math.SQRT1_2,
+};
+
+/**
+ * Build world-from-camera quaternion from DeviceOrientation alpha/beta/gamma (deg).
+ *
+ * Matches the Three.js DeviceOrientationControls convention:
+ *   euler(beta, alpha, −gamma, 'YXZ') * qX(−90°)
+ * so that yawing an upright phone (changing alpha) pans the optical axis in
+ * the horizontal plane, pitching (beta) tilts elevation, and screen.orientation
+ * is applied as a final Z rotation.
  */
 export function orientationToQuat(
   alphaDeg: number,
@@ -110,7 +129,7 @@ export function orientationToQuat(
 ): Quat {
   const a = (alphaDeg * Math.PI) / 180;
   const b = (betaDeg * Math.PI) / 180;
-  const g = (gammaDeg * Math.PI) / 180;
+  const g = (-gammaDeg * Math.PI) / 180; // Three.js uses −gamma
   const s = (-screenAngleDeg * Math.PI) / 180;
 
   const cA = Math.cos(a / 2);
@@ -120,13 +139,16 @@ export function orientationToQuat(
   const cG = Math.cos(g / 2);
   const sG = Math.sin(g / 2);
 
-  // ZXY: q = qZ(alpha) * qX(beta) * qY(gamma)
-  const qZ: Quat = { x: 0, y: 0, z: sA, w: cA };
+  // YXZ: q = qY(alpha) * qX(beta) * qZ(-gamma)
+  const qY: Quat = { x: 0, y: sA, z: 0, w: cA };
   const qX: Quat = { x: sB, y: 0, z: 0, w: cB };
-  const qY: Quat = { x: 0, y: sG, z: 0, w: cG };
-  let q = qMul(qMul(qZ, qX), qY);
+  const qZ: Quat = { x: 0, y: 0, z: sG, w: cG };
+  let q = qMul(qMul(qY, qX), qZ);
 
-  // Compensate screen orientation about Z
+  // Screen frame → rear-camera optical frame
+  q = qMul(q, CAMERA_FROM_DEVICE);
+
+  // Compensate screen orientation about world/camera Z
   const cS = Math.cos(s / 2);
   const sS = Math.sin(s / 2);
   q = qMul(q, { x: 0, y: 0, z: sS, w: cS });
