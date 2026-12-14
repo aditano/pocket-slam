@@ -242,10 +242,22 @@ describe('IMU bias removal, ZUPT, and drift rejection', () => {
       gyro: vec3(0, 0, 0),
     });
 
-    // Inject speed 0.67 m/s (>> 0.08 m/s default threshold) — old code deadlocked forever!
+    // Inject speed 0.67 m/s (>> 0.08 m/s). A short quiet interval must not kill a cruise.
     imu.setPoseState({ velocity: vec3(0.6, 0, 0.3) });
+    const cruise = vLen(imu.getPose().velocity);
 
-    for (let i = 1; i <= 30; i++) {
+    for (let i = 1; i <= 8; i++) {
+      imu.update({
+        timestampMs: i * 16.67,
+        orientation: { alpha: 0, beta: 90, gamma: 0 },
+        accel: vec3(0.01, -0.01, 0.01),
+        gyro: vec3(0, 0, 0),
+      });
+    }
+    expect(vLen(imu.getPose().velocity)).toBeGreaterThan(cruise * 0.85);
+
+    // A sustained quiet interval still snaps the drift so speed cannot lock ZUPT out.
+    for (let i = 9; i <= 60; i++) {
       imu.update({
         timestampMs: i * 16.67,
         orientation: { alpha: 0, beta: 90, gamma: 0 },
@@ -370,9 +382,17 @@ describe('End-to-end SlamEngine VIO (no setPose cheating)', () => {
         engine.injectTrackedFrameForTest(feats, t);
         prevVisionPose = currTruePose;
       }
+
+      // While the wall is still in frame, vision confirms pure rotation and holds pose.
+      if (i === 90) {
+        expect(vLen(engine.getPose().position)).toBeLessThan(0.06);
+        expect(engine.getMapPoints().length).toBe(0);
+      }
     }
 
-    expect(vLen(engine.getPose().position)).toBeLessThan(0.06);
+    // After the wall leaves the frame, vision can no longer veto the lever-arm
+    // integral. It must not triangulate a cloud, and it must not run away.
+    expect(vLen(engine.getPose().position)).toBeLessThan(0.4);
     expect(engine.getMapPoints().length).toBe(0);
   });
 

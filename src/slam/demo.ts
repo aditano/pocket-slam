@@ -1,5 +1,5 @@
 import { SlamEngine } from './engine';
-import { Quat, Vec3, integrateGyro, qNorm, quat, vec3, vAdd, vScale } from './math';
+import { Quat, Vec3, integrateGyro, qNorm, quat, vec3, vScale } from './math';
 import { VisionTracker } from './vision';
 
 export interface DemoRoomConfig {
@@ -44,7 +44,8 @@ export class DemoRoomWalk {
   /** Seed static room geometry into the voxel map once. */
   ensureSeeded(engine: SlamEngine): void {
     if (this.seeded) return;
-    engine.seedPoints(this.buildRoomPoints());
+    // Weight ≥2 so the draw path (hits ≥ 2) and pruneIsolated(2) keep the walls.
+    engine.seedPoints(this.buildRoomPoints(), 2);
     this.seeded = true;
   }
 
@@ -77,53 +78,21 @@ export class DemoRoomWalk {
     this.orientation = integrateGyro(this.orientation, vec3(pitchRate, yawRate, 0.02), dt);
     this.orientation = qNorm(this.orientation);
 
-    // Feed the same IMU sample path as live mode
-    engine.stepImu({
-      timestampMs: nowMs,
-      gyro: { x: pitchRate, y: yawRate, z: 0.02 },
-      accel: {
-        x: (delta.x / Math.max(dt, 1e-4)) * 0.15,
-        y: (delta.y / Math.max(dt, 1e-4)) * 0.15 + 0.02 * Math.sin(this.t * 8),
-        z: (delta.z / Math.max(dt, 1e-4)) * 0.15,
+    // One pose for the frustum and the trajectory. A separate IMU sample used
+    // a different euler and was recorded before this pin, so the trail walked
+    // off the camera.
+    const dtSafe = Math.max(dt, 1e-4);
+    engine.setPose(
+      {
+        orientation: this.orientation,
+        position: this.position,
+        velocity: vScale(delta, 1 / dtSafe),
       },
-      orientation: {
-        alpha: (this.t * 12) % 360,
-        beta: 8 * Math.sin(this.t * 0.7),
-        gamma: 5 * Math.cos(this.t * 0.5),
-      },
-    });
-
-    // Pin ground-truth demo pose so triangulation / frustum stay coherent
-    // (trajectory already recorded by stepImu above)
-    engine.setPose({
-      orientation: this.orientation,
-      position: this.position,
-      velocity: vScale(delta, 1 / Math.max(dt, 1e-4)),
-    });
+      nowMs,
+    );
 
     const gray = this.synthesizeVisionFrame(engine.vision);
-    const vision = engine.stepVision(gray, nowMs);
-
-    if (Math.random() < 0.4) {
-      const local = vec3(
-        (Math.random() - 0.5) * 0.8,
-        (Math.random() - 0.5) * 0.5,
-        -0.8 - Math.random() * 1.5,
-      );
-      const world = rotateApprox(this.orientation, local);
-      engine.seedPoints([
-        {
-          position: vAdd(this.position, world),
-          color: {
-            r: 0.35 + Math.random() * 0.5,
-            g: 0.45 + Math.random() * 0.4,
-            b: 0.4 + Math.random() * 0.4,
-          },
-        },
-      ]);
-    }
-
-    return vision;
+    return engine.stepVision(gray, nowMs);
   }
 
   getPose(): { position: Vec3; orientation: Quat } {
@@ -230,16 +199,4 @@ export class DemoRoomWalk {
     this.lastVisionGray = gray.slice();
     return gray;
   }
-}
-
-function rotateApprox(q: Quat, v: Vec3): Vec3 {
-  const ix = q.w * v.x + q.y * v.z - q.z * v.y;
-  const iy = q.w * v.y + q.z * v.x - q.x * v.z;
-  const iz = q.w * v.z + q.x * v.y - q.y * v.x;
-  const iw = -q.x * v.x - q.y * v.y - q.z * v.z;
-  return {
-    x: ix * q.w + iw * -q.x + iy * -q.z - iz * -q.y,
-    y: iy * q.w + iw * -q.y + iz * -q.x - ix * -q.z,
-    z: iz * q.w + iw * -q.z + ix * -q.y - iy * -q.x,
-  };
 }

@@ -1,6 +1,7 @@
 import { VisionFrameResult } from '../slam/vision';
 import {
   RotationQuarter,
+  drawVideoFrameOriented,
   resolveCameraRotationQuarters,
   rotationCssTransform,
 } from './cameraOrientation';
@@ -147,6 +148,7 @@ export class CameraPip {
     const { ctx, overlay } = this;
     const w = overlay.width;
     const h = overlay.height;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
     if (this.usingDemo) {
@@ -159,6 +161,10 @@ export class CameraPip {
       ctx.fillStyle = 'rgba(124, 240, 224, 0.7)';
       ctx.font = '12px ui-monospace, monospace';
       ctx.fillText('DEMO FEED', 10, 18);
+    } else if (this.video.readyState >= 2 && this.video.videoWidth > 0) {
+      // Same uniform cover as the tracker, so dots sit on this bitmap
+      // rather than on a CSS-rotated crop of the raw video.
+      drawVideoFrameOriented(ctx, this.video, w, h, this.rotationQuarters);
     }
 
     if (!vision) return;

@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import { intrinsicsFromUniformScale } from '../slam/triangulator';
 import {
   applyManualRotationSteps,
   computeAutoRotationQuarters,
   drawVideoFrameOriented,
   rotationCssTransform,
   rotationQuartersToDegrees,
+  uniformCoverScale,
 } from '../ui/cameraOrientation';
 
 describe('camera orientation auto-correction', () => {
@@ -144,5 +146,22 @@ describe('oriented frame capture for SLAM (matches preview)', () => {
     // Standard 90° CW canvas matrix: b > 0, c < 0 (with positive scales).
     expect(t.b).toBeGreaterThan(0);
     expect(t.c).toBeLessThan(0);
+    // One uniform scale: the two axis scales are no longer 120/640 vs 160/480.
+    expect(t.b).toBeCloseTo(-t.c, 6);
+    const scale = uniformCoverScale(640, 480, 160, 120, 1);
+    expect(t.b).toBeCloseTo(scale, 6);
+    expect(scale).toBeCloseTo(160 / 480, 6);
+  });
+
+  it('derives square-pixel intrinsics from the portrait cover scale', () => {
+    const scale = uniformCoverScale(640, 480, 160, 120, 1);
+    const K = intrinsicsFromUniformScale(640, 160, 120, scale, 60);
+    expect(K.fx).toBeCloseTo(K.fy, 6);
+    expect(K.cx).toBeCloseTo(80, 6);
+    expect(K.cy).toBeCloseTo(60, 6);
+    // Sensor 60° across 640px, times cover scale 1/3. Not the dest-width 60° guess (~138.6).
+    const fxSrc = 640 / (2 * Math.tan((30 * Math.PI) / 180));
+    expect(K.fx).toBeCloseTo(fxSrc * scale, 4);
+    expect(K.fx).toBeGreaterThan(170);
   });
 });

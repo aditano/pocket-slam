@@ -357,6 +357,12 @@ body {
   object-fit: cover;
 }
 
+/* The overlay blits the same upright frame the tracker uses. The raw
+   video's CSS rotate+scale is a different crop, so keep it off the picture. */
+.camera-pip-video {
+  visibility: hidden;
+}
+
 .camera-pip-overlay {
   pointer-events: none;
 }

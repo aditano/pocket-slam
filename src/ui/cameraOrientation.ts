@@ -108,10 +108,41 @@ export function rotationCssTransform(q: RotationQuarter, boxAspect = 4 / 3): str
   return `rotate(${deg}deg)`;
 }
 
+/** Uniform cover of a rotated sensor buffer into the tracker / overlay bitmap. */
+export interface OrientedFrameDraw {
+  /** One scale for both axes (cover). Portrait must not use a second scale. */
+  scale: number;
+  quarters: RotationQuarter;
+  srcW: number;
+  srcH: number;
+  destW: number;
+  destH: number;
+}
+
+/**
+ * Uniform cover scale after `quarters` clockwise turns.
+ * Odd quarters swap the sensor axes, so the scale is `max(dest / rotatedSize)`.
+ */
+export function uniformCoverScale(
+  srcW: number,
+  srcH: number,
+  destW: number,
+  destH: number,
+  quarters: RotationQuarter,
+): number {
+  const odd = quarters === 1 || quarters === 3;
+  const rotW = odd ? srcH : srcW;
+  const rotH = odd ? srcW : srcH;
+  if (!(rotW > 0 && rotH > 0 && destW > 0 && destH > 0)) return 1;
+  return Math.max(destW / rotW, destH / rotH);
+}
+
 /**
  * Draw a video frame into a destination canvas with the same upright rotation
  * as the preview, so feature extraction / SLAM sees IMU-aligned pixels.
  *
+ * One uniform cover scale (centered crop). Independent X/Y scales stretch a
+ * portrait phone's landscape sensor into the 4:3 tracker and disagree with K.
  * Destination size stays `destWidth × destHeight` (vision resolution).
  */
 export function drawVideoFrameOriented(
@@ -120,7 +151,7 @@ export function drawVideoFrameOriented(
   destWidth: number,
   destHeight: number,
   quarters: RotationQuarter,
-): void {
+): OrientedFrameDraw {
   const srcW =
     'videoWidth' in video && typeof video.videoWidth === 'number' && video.videoWidth > 0
       ? video.videoWidth
@@ -129,43 +160,62 @@ export function drawVideoFrameOriented(
     'videoHeight' in video && typeof video.videoHeight === 'number' && video.videoHeight > 0
       ? video.videoHeight
       : destHeight;
+  const scale = uniformCoverScale(srcW, srcH, destWidth, destHeight, quarters);
 
   ctx.save();
-  // Reset then apply rotation about destination center so upright content fills dest.
   switch (quarters) {
     case 0:
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.drawImage(video, 0, 0, srcW, srcH, 0, 0, destWidth, destHeight);
+      ctx.setTransform(
+        scale,
+        0,
+        0,
+        scale,
+        (destWidth - scale * srcW) / 2,
+        (destHeight - scale * srcH) / 2,
+      );
       break;
-    case 1: {
-      // 90° CW: buffer landscape → portrait upright; map into destWidth×destHeight.
-      // x' = destW - y_src_scaled, y' = x_src_scaled
-      const scaleX = destHeight / srcW;
-      const scaleY = destWidth / srcH;
-      ctx.setTransform(0, scaleX, -scaleY, 0, destWidth, 0);
-      ctx.drawImage(video, 0, 0, srcW, srcH, 0, 0, srcW, srcH);
+    case 1:
+      // 90° CW about the dest center, one scale. b = s, c = -s.
+      ctx.setTransform(
+        0,
+        scale,
+        -scale,
+        0,
+        destWidth / 2 + (scale * srcH) / 2,
+        destHeight / 2 - (scale * srcW) / 2,
+      );
       break;
-    }
     case 2:
-      ctx.setTransform(-1, 0, 0, -1, destWidth, destHeight);
-      ctx.drawImage(video, 0, 0, srcW, srcH, 0, 0, destWidth, destHeight);
+      ctx.setTransform(
+        -scale,
+        0,
+        0,
+        -scale,
+        destWidth / 2 + (scale * srcW) / 2,
+        destHeight / 2 + (scale * srcH) / 2,
+      );
       break;
-    case 3: {
-      // 270° CW (= 90° CCW)
-      const scaleX = destHeight / srcW;
-      const scaleY = destWidth / srcH;
-      ctx.setTransform(0, -scaleX, scaleY, 0, 0, destHeight);
-      ctx.drawImage(video, 0, 0, srcW, srcH, 0, 0, srcW, srcH);
+    case 3:
+      // 270° CW. b = -s, c = s.
+      ctx.setTransform(
+        0,
+        -scale,
+        scale,
+        0,
+        destWidth / 2 - (scale * srcH) / 2,
+        destHeight / 2 + (scale * srcW) / 2,
+      );
       break;
-    }
     default: {
       const _exhaustive: never = quarters;
       void _exhaustive;
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.drawImage(video, 0, 0, srcW, srcH, 0, 0, destWidth, destHeight);
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
     }
   }
+  ctx.drawImage(video, 0, 0, srcW, srcH, 0, 0, srcW, srcH);
   ctx.restore();
+
+  return { scale, quarters, srcW, srcH, destW: destWidth, destH: destHeight };
 }
 
 /**

@@ -99,6 +99,18 @@ export function qRotate(q: Quat, v: Vec3): Vec3 {
   return { x: r.x, y: r.y, z: r.z };
 }
 
+/** World-Y yaw of the camera forward axis (body −Z). 0 when forward is world −Z. */
+export function yawAboutWorldY(q: Quat): number {
+  const fwd = qRotate(q, { x: 0, y: 0, z: -1 });
+  return Math.atan2(fwd.x, -fwd.z);
+}
+
+/** Pure yaw about world +Y. */
+export function qYaw(rad: number): Quat {
+  const h = rad / 2;
+  return { x: 0, y: Math.sin(h), z: 0, w: Math.cos(h) };
+}
+
 /** Integrate angular velocity (rad/s) into quaternion over dt seconds. */
 export function integrateGyro(q: Quat, gyro: Vec3, dt: number): Quat {
   const half = 0.5 * dt;
